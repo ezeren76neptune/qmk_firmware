@@ -90,7 +90,7 @@ Flash layout (24 KiB):
 | Range | Contents |
 |---|---|
 | `0x0000-0x0FFF` | Razer's bootloader (USB `1532:110D`), from the stock flash, with the factory serial number. Patched so that key 01 held while plugging in enters it |
-| `0x1000-0x4FFF` | QMK, linked at 0x1000. The bootloader can only erase and write this range, so QMK must fit in 16 KiB (the default keymap: 15.6 KiB) |
+| `0x1000-0x4FFF` | QMK, linked at 0x1000. The bootloader can only erase and write this range, so QMK must fit in 16 KiB (the default keymap: 15.8 KiB; each extra layer takes 60 bytes, so up to 7 layers fit) |
 | `0x5000-0x5FFF` | Razer's settings (unused by QMK) and, at `0x5FFC`, the bootloader's marker: `0x12345678` = update in progress (stay in the bootloader), `0x12305670` = done |
 
 The controller board, as photographed:
@@ -167,6 +167,17 @@ root (`util/udev/50-razer-orbweaver.rules`). The app runs from this
 repository. Without the app, reading and flashing on Linux still need pyusb
 and that rule; the rule's header says how to install it by hand. Tested on
 Fedora 44 (KDE, Wayland) with Docker: reading, building and flashing.
+
+#### Live view
+
+On Linux the editor shows the keys you hold and follows the layer the keypad is
+on. The firmware answers vendor request `0x01` on endpoint 0 (`stock.c`) with 6
+bytes: the active layers as a bit mask, then the held keys of each matrix row.
+Raw HID, the usual way, needs more RAM than this chip has left. The udev rule
+gives you access to that request, so any program you run could see this
+keypad's keys too; leave out its second rule if you do not want the live view.
+Firmware built before this was added needs one flash first. Not on Windows:
+its keyboard driver does not pass vendor requests on.
 
 #### Reading the keymap off the keypad
 

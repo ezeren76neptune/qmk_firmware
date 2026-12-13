@@ -55,9 +55,10 @@ EOF
 update-desktop-database "$data/applications" 2>/dev/null || true
 
 if ! cmp -s "$repo/util/udev/50-razer-orbweaver.rules" "$rule"; then
-    echo "Adding the udev rule for flashing without root ($rule):"
+    echo "Adding the udev rule for flashing and live view without root ($rule):"
     sudo install -m 644 "$repo/util/udev/50-razer-orbweaver.rules" "$rule"
     sudo udevadm control --reload-rules
     sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=1532
+    sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=feed
 fi
 echo "Installed. Open \"Orbweaver Keymap\" from your application menu."

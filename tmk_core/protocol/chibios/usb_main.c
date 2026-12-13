@@ -246,8 +246,17 @@ static void set_led_transfer_cb(USBDriver *usbp) {
     }
 }
 
+/* Lets a keyboard answer vendor requests on endpoint 0. Runs in the USB interrupt. */
+__attribute__((weak)) bool usb_vendor_request_kb(USBDriver *usbp) {
+    return false;
+}
+
 static bool usb_requests_hook_cb(USBDriver *usbp) {
     usb_control_request_t *setup = (usb_control_request_t *)usbp->setup;
+
+    if ((setup->bmRequestType & USB_RTYPE_TYPE_MASK) == USB_RTYPE_TYPE_VENDOR) {
+        return usb_vendor_request_kb(usbp);
+    }
 
     /* Handle HID class specific requests */
     if ((setup->bmRequestType & (USB_RTYPE_TYPE_MASK | USB_RTYPE_RECIPIENT_MASK)) == (USB_RTYPE_TYPE_CLASS | USB_RTYPE_RECIPIENT_INTERFACE)) {

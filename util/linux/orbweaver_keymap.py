@@ -82,7 +82,10 @@ def main():
         win.activateWindow()
 
     single.newConnection.connect(raise_window)
-    return app.exec()
+    status = app.exec()
+    server.shutdown()
+    server.server_close()
+    return status
 
 
 if __name__ == "__main__":

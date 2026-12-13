@@ -1,8 +1,12 @@
 # Lets a logged-in user flash a Razer Orbweaver running QMK through its Razer
-# bootloader (keyboards/razer/orbweaver/stock, util/razer_orbweaver_usb_flash.py).
+# bootloader, and watch it live (keyboards/razer/orbweaver/stock, util/razer_orbweaver_usb_flash.py).
 #
 #   sudo cp util/udev/50-razer-orbweaver.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 #
 # Razer Bootloader, 1532:110D
 SUBSYSTEMS=="usb", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="110d", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+
+# The keypad running QMK, FEED:0113: lets the keymap editor show held keys and
+# the active layer. It also lets any program you run see this keypad's keys.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="feed", ATTR{idProduct}=="0113", TAG+="uaccess", MODE="0660", GROUP="plugdev"

@@ -66,7 +66,8 @@ DEFAULT_LAYERS = [
 def load_layout():
     kb = json.loads((KB_DIR / "keyboard.json").read_text(encoding="utf-8"))
     keys = kb["layouts"]["LAYOUT"]["layout"]
-    return [{"label": k.get("label", ""), "x": k["x"], "y": k["y"], "w": k.get("w", 1), "h": k.get("h", 1)} for k in keys]
+    return [{"label": k.get("label", ""), "x": k["x"], "y": k["y"], "w": k.get("w", 1), "h": k.get("h", 1),
+             "matrix": k["matrix"]} for k in keys]
 
 
 def keymap_path(name):
@@ -354,6 +355,43 @@ def keypad_status():
     return "bootloader" if "1532:110d" in ids else "qmk" if "feed:0113" in ids else "none"
 
 
+stopping = threading.Event()  # set when the program ends; libusb crashes if it is still in use then
+
+
+def live_states():
+    """What the keypad is doing, until stopping is set: (problem, reply) whenever it changes,
+    where reply is the 6 bytes of ORBWEAVER_REQ_LIVE_STATE (stock.c) or None."""
+    if sys.platform == "win32":  # the keyboard's own driver does not pass vendor requests on
+        yield "unsupported", None
+        return
+    try:
+        import usb.core
+    except ImportError:
+        yield "unsupported", None
+        return
+    dev, last = None, 0
+    while not stopping.is_set():
+        problem, reply = None, None
+        try:
+            dev = dev or usb.core.find(idVendor=0xFEED, idProduct=0x0113)
+            if dev:
+                reply = list(dev.ctrl_transfer(0xC0, 0x01, 0, 0, 6, timeout=500))
+            else:
+                problem = "unplugged"
+        except usb.core.NoBackendError:
+            yield "unsupported", None
+            return
+        except usb.core.USBError as e:
+            # 13: no permission, 32: the request was refused, so older firmware; else it was unplugged
+            problem, dev = {13: "denied", 32: "old firmware"}.get(e.errno, "unplugged"), None
+        if (problem, reply) != last:
+            last = (problem, reply)
+            yield last
+        else:
+            yield None
+        stopping.wait(1 if problem else 0.012)  # a quick tap holds a key for 30 ms or more
+
+
 # --------------------------------------------------------------------------- web server
 
 class Editor:
@@ -409,6 +447,8 @@ def make_handler(ed):
                     km = {"layers": [list(l) for l in DEFAULT_LAYERS], "exists": False, "error": str(e)}
                 return self._send(200, {"layout": ed.layout, "keymap": ed.keymap, "km": km,
                                         "defaults": DEFAULT_LAYERS, "maxLayers": MAX_LAYERS, "platform": sys.platform})
+            if path == "/api/live":
+                return self._live()
             if path == "/api/keypad":
                 return self._send(200, {"keypad": keypad_status()})
             if path == "/api/job":
@@ -420,6 +460,24 @@ def make_handler(ed):
                         pass
                 return self._send(200, ed.job.snapshot(since))
             return self._send(404, {"error": "not found"})
+
+        def _live(self):
+            """Server-sent events, until the page goes away."""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            sent = time.monotonic()
+            try:
+                for state in live_states():
+                    if state:
+                        self.wfile.write(b"data: " + json.dumps({"problem": state[0], "reply": state[1]}).encode() + b"\n\n")
+                        sent = time.monotonic()
+                    elif time.monotonic() - sent > 5:
+                        self.wfile.write(b":\n\n")  # notices a page that has gone
+                        sent = time.monotonic()
+            except OSError:
+                pass
 
         def do_POST(self):
             if not self._host_ok() or self.headers.get("X-Token") != ed.token:
@@ -459,6 +517,11 @@ class Server(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second server bind a port that is in
     # use; fail instead, so a second copy cannot share the port.
     allow_reuse_address = sys.platform != "win32"
+    daemon_threads = False  # so that server_close() waits for them
+
+    def server_close(self):
+        stopping.set()
+        super().server_close()
 
 
 def main(argv=None):
@@ -491,6 +554,7 @@ def main(argv=None):
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    server.server_close()
     return 0
 
 
@@ -511,6 +575,7 @@ body { margin:0; font:14px/1.45 system-ui, "Noto Sans", "Segoe UI", sans-serif; 
 button, select, input { font:inherit; color:inherit; }
 button { border:1px solid var(--edge); border-radius:5px; background:var(--cap); padding:6px 12px; cursor:pointer; }
 button:hover:not(:disabled) { border-color:var(--ink); }
+button:active:not(:disabled) { transform:translateY(1px); filter:brightness(.88); }
 button:disabled { opacity:.45; cursor:default; }
 :focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
 h2 { font-size:14px; font-weight:600; margin:22px 0 8px; }
@@ -521,6 +586,7 @@ header { display:flex; flex-wrap:wrap; gap:8px 20px; align-items:center; padding
 #tabs button { display:flex; align-items:center; gap:8px; border-color:transparent; background:none; }
 #tabs button:hover { border-color:var(--edge); }
 #tabs button[aria-pressed=true] { background:var(--cap); border-color:var(--edge); font-weight:600; }
+#tabs button.live { box-shadow:inset 0 -3px 0 var(--ink); }
 .leds { display:inline-flex; gap:3px; }
 .leds i { width:7px; height:7px; border-radius:50%; border:1px solid var(--soft); }
 .leds i.on { background:var(--c); border-color:var(--c); }
@@ -553,11 +619,12 @@ main { display:grid; grid-template-columns:auto minmax(0,1fr); min-height:0; }
 .key .num ~ small { margin-bottom:calc(-.12 * var(--u)); }
 .key.through b { color:var(--key-soft); font-weight:400; text-shadow:none; }
 .key[aria-pressed=true] { outline:2px solid #fff; outline-offset:2px; }
+.key.down, .key:active:not(:disabled) { transform:translateY(2px); box-shadow:0 0 0 #0b0c0e; filter:none; }
+.key.down { background:var(--light); box-shadow:0 0 calc(.35 * var(--u)) color-mix(in srgb, var(--light) 60%, transparent); }
+.key.down b, .key.down small { color:#14161a; text-shadow:none; }
 .key.press { outline:3px solid #fff; outline-offset:2px; animation:press 1.1s ease-in-out infinite alternate; }
 @keyframes press { to { outline-color:transparent; transform:translateY(2px); } }
 @media (prefers-reduced-motion: reduce) { .key.press { animation:none; } }
-#notes { max-width:calc(9 * var(--u)); margin-top:20px; }
-#notes p { margin:0 0 6px; }
 
 #side { background:var(--panel); border-left:1px solid var(--edge); padding:18px 22px 26px; overflow:hidden scroll; container-type:inline-size; }
 #what { font-size:21px; font-weight:600; line-height:1.25; margin:0; }
@@ -612,7 +679,7 @@ footer { border-top:1px solid var(--edge); background:var(--panel); }
   </div>
 </header>
 <main>
-  <section id="pad" aria-label="Keypad"><div id="board"></div><div id="notes" class="soft"></div></section>
+  <section id="pad" aria-label="Keypad"><div id="board"></div></section>
   <section id="side" aria-label="Selected key"></section>
 </main>
 <footer>
@@ -623,6 +690,7 @@ footer { border-top:1px solid var(--edge); background:var(--panel); }
 <script>
 const TOKEN = "__TOKEN__", $ = id => document.getElementById(id);
 let S = null, layers = [], cur = 0, sel = 0, dirty = false, logNext = 0, polling = null, found = false, press = [];
+let held = new Set(), liveLayer = null, liveProblem = null;  // what the keypad reports
 
 const LED = ["#6cabff", "#ff7a6e", "#5fdc93"];  // farthest, middle, closest
 const LIGHT = ["#6cabff", "#ff8a7e", "#dc9bff", "#5fdc93", "#5cdde6", "#f3d05a", "#f2f4f6", "#b4bac2"];  // what they mix to, per layer
@@ -681,7 +749,7 @@ function drawTabs() {
   $("tabs").replaceChildren(...layers.map((_, i) => {
     const leds = el("span", { className: "leds" });
     LED.forEach((c, n) => { const d = el("i", { className: ledOn(i, n) ? "on" : "" }); d.style.setProperty("--c", c); leds.append(d); });
-    return el("button", { onclick: () => { cur = i; draw(); }, data: { "aria-pressed": i === cur } }, leds, "Layer " + i);
+    return el("button", { className: i === liveLayer ? "live" : "", onclick: () => { cur = i; draw(); }, data: { "aria-pressed": i === cur } }, leds, "Layer " + i);
   }));
   $("addLayer").disabled = layers.length >= S.maxLayers;
   $("delLayer").disabled = layers.length <= 1;
@@ -707,24 +775,16 @@ function drawBoard() {
     const lb = through ? (cur && !/^KC_(TRNS|NO)$/.test(layers[0][i]) ? label(layers[0][i]) : { k: "" }) : own === "KC_NO" ? { k: "" } : label(own);
     const size = lb.k.length > 6 ? "long" : lb.k.length > 2 ? "mid" : "";
     b.append(el("button", {
-      className: "key" + (through ? " through" : "") + (/^D-pad/.test(k.label) ? " dpad" : "") + (press.includes(i) ? " press" : ""),
+      className: "key" + (through ? " through" : "") + (/^D-pad/.test(k.label) ? " dpad" : "") + (press.includes(i) ? " press" : "") + (held.has(i) ? " down" : ""),
       title: own, onclick: () => { sel = i; draw(); },
       data: { "aria-pressed": i === sel, "aria-label": keyName(i) + ": " + label(own).say },
       style: { left: at(k.x), top: at(k.y), width: "calc(" + (k.w - .06) + " * var(--u))", height: "calc(" + (k.h - .06) + " * var(--u))" }
     }, /^\d+$/.test(k.label) ? el("small", { className: "num" }, k.label) : "", el("b", { className: size }, lb.k), lb.h ? el("small", {}, lb.h) : ""));
   });
   if (focus) b.querySelectorAll(".key")[sel].focus();
-
-  const list = a => a.join(", ").replace(/, (\d+)$/, " and $1"), found = routes(), lost = layers.map((_, i) => i).filter(i => !found.has(i));
-  const lit = ["farthest", "middle", "closest"].filter((_, i) => ledOn(cur, i)), r = bootRoute();
-  $("notes").replaceChildren(
-    el("p", {}, "On layer " + cur + " the keypad lights " + (lit.length === 3 ? "all three LEDs." : lit.length ? "the " + lit.join(" and ") + " LED" + (lit.length > 1 ? "s." : ".") : "no LEDs.") +
-      (layers[cur].includes("KC_TRNS") ? cur ? " Grey keys are see-through: they do what the layer below does." : " Blank keys do nothing." : "")),
-    lost.length ? el("p", {}, "No key leads to layer" + (lost.length > 1 ? "s " : " ") + list(lost) + ", so " + (lost.length > 1 ? "they are" : "it is") + " unused.") : "",
-    el("p", {}, r ? "For flashing mode, " + r + "." : "No key puts the keypad in flashing mode. Hold key 01 while plugging it in instead."));
 }
 
-// the shortest way from layer 0 to every layer that keys lead to: layer -> steps
+// the shortest way from layer 0 to each layer that keys lead to: layer -> steps
 function routes() {
   const found = new Map([[0, []]]);
   for (const [l, steps] of found) layers[l].forEach((own, i) => {
@@ -856,9 +916,32 @@ function start(kind) {
     .catch(e => { say(e.message, true); busy(false); });
 }
 
+// The keypad's reply: active layers as a bit mask, then the held keys per matrix row.
+// The page follows the keypad when its layer changes; in between you can look at any layer.
+function live(e) {
+  const { problem, reply } = JSON.parse(e.data), was = liveLayer;
+  liveProblem = problem;
+  held = new Set(reply ? S.layout.map((_, i) => i).filter(i => { const [r, c] = S.layout[i].matrix; return reply[1 + r] >> c & 1; }) : []);
+  liveLayer = reply ? 31 - Math.clz32(reply[0] | 1) : null;
+  if (liveLayer === was) $("board").querySelectorAll(".key").forEach((k, i) => k.classList.toggle("down", held.has(i)));
+  else {
+    if (liveLayer !== null && liveLayer < layers.length) cur = liveLayer;
+    draw();
+  }
+  checkPlug();
+}
+let stream = null;
+function watch() {  // only while the window can be seen
+  if (document.hidden) { if (stream) stream.close(); stream = null; }
+  else if (!stream) { stream = new EventSource("/api/live"); stream.onmessage = live; }
+}
+document.addEventListener("visibilitychange", watch);
+// The keypad types into this page as well: without this its Space would press the button you last clicked.
+document.addEventListener("click", e => { if (e.detail && document.activeElement.matches("button, summary")) document.activeElement.blur(); });
+
 function checkPlug() {
   api("/api/keypad").then(r => {
-    $("plug").textContent = { qmk: "Keypad connected", bootloader: "Keypad ready to flash", none: "Keypad not connected" }[r.keypad] || "";
+    $("plug").textContent = { qmk: { "old firmware": "Keypad connected. Flash it once to see key presses here.", denied: "Keypad connected. Run util/linux/install.sh again to see key presses here." }[liveProblem] || "Keypad connected" + (liveLayer === null ? "" : ", on layer " + liveLayer), bootloader: "Keypad ready to flash", none: "Keypad not connected" }[r.keypad] || "";
     $("plug").className = r.keypad === "none" ? "soft" : "soft in";
   }).catch(() => {});
 }
@@ -906,7 +989,7 @@ function closeWarning() {
   return polling ? "The keypad is being built for, read or flashed. Stop that and quit?" : dirty ? "Quit without saving your changes?" : "";
 }
 window.addEventListener("beforeunload", e => { if (closeWarning()) { e.preventDefault(); e.returnValue = ""; } });
-load().then(() => { checkPlug(); setInterval(checkPlug, 2000); }).catch(e => say("Could not load: " + e.message, true));
+load().then(() => { checkPlug(); setInterval(checkPlug, 2000); watch(); }).catch(e => say("Could not load: " + e.message, true));
 </script>
 </body></html>
 """

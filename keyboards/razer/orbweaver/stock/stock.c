@@ -43,6 +43,27 @@ void housekeeping_task_kb(void) {
 #endif
 
 /*
+ * Live state for the keymap editor: vendor request 0x01 (device to host)
+ * returns the active layers as a bit mask, then one byte per matrix row with
+ * the keys held down. It costs no endpoint, which raw HID would, and this chip
+ * does not have the RAM for that.
+ */
+#define ORBWEAVER_REQ_LIVE_STATE 0x01
+
+bool usb_vendor_request_kb(USBDriver *usbp) {
+    static uint8_t live[1 + MATRIX_ROWS];
+    if (usbp->setup[0] != (USB_RTYPE_DIR_DEV2HOST | USB_RTYPE_TYPE_VENDOR | USB_RTYPE_RECIPIENT_DEVICE) || usbp->setup[1] != ORBWEAVER_REQ_LIVE_STATE) {
+        return false;
+    }
+    live[0] = layer_state | default_layer_state;
+    for (uint8_t i = 0; i < MATRIX_ROWS; i++) {
+        live[1 + i] = matrix_get_row(i);
+    }
+    usbSetupTransfer(usbp, live, sizeof(live), NULL);
+    return true;
+}
+
+/*
  * QMK runs at 0x1000 behind Razer's own USB bootloader (1532:110D, the one
  * Synapse used for firmware updates); util/razer_orbweaver_usb_flash.py
  * writes a new QMK through it.
