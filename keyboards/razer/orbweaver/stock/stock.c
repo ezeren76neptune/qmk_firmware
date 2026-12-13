@@ -32,28 +32,43 @@ bool process_record_kb(uint16_t keycode, keyrecord_t *record) {
     return process_record_user(keycode, record);
 }
 
-void housekeeping_task_kb(void) {
+static void breathing_task(void) {
     if (breathing && is_backlight_enabled() && timer_elapsed(breath_timer) >= ORBWEAVER_BREATH_STEP_MS) {
         breath_timer = timer_read();
         breath_step  = (breath_step + 1) % (2 * BACKLIGHT_LEVELS);
         backlight_set(breath_step <= BACKLIGHT_LEVELS ? breath_step : 2 * BACKLIGHT_LEVELS - breath_step);
     }
-    housekeeping_task_user();
 }
 #endif
 
 /*
- * Live state for the keymap editor: vendor request 0x01 (device to host)
- * returns the active layers as a bit mask, then one byte per matrix row with
- * the keys held down. It costs no endpoint, which raw HID would, and this chip
- * does not have the RAM for that.
+ * Live state and host keys, for the keymap editor and the application maps
+ * (util/linux). Vendor request 0x01 (device to host) returns the active layers
+ * as a bit mask, then one byte per matrix row with the keys held down. Request
+ * 0x02 returns the same and takes a mask in wValue and wIndex, one bit per
+ * key (row * MATRIX_COLS + col): those keys are left to the host and do
+ * nothing here. The mask lapses when the host has not asked for a while, so
+ * the keypad's own keymap is back as soon as the software is gone.
+ *
+ * This costs no endpoint, which raw HID would, and this chip does not have the
+ * RAM for that.
  */
 #define ORBWEAVER_REQ_LIVE_STATE 0x01
+#define ORBWEAVER_REQ_HOST_KEYS 0x02
+#define ORBWEAVER_HOST_CHECK_MS 250 /* the mask lapses after one to two of these */
+
+static volatile uint32_t host_keys;
+static volatile bool     host_asked;
 
 bool usb_vendor_request_kb(USBDriver *usbp) {
     static uint8_t live[1 + MATRIX_ROWS];
-    if (usbp->setup[0] != (USB_RTYPE_DIR_DEV2HOST | USB_RTYPE_TYPE_VENDOR | USB_RTYPE_RECIPIENT_DEVICE) || usbp->setup[1] != ORBWEAVER_REQ_LIVE_STATE) {
+    if (usbp->setup[0] != (USB_RTYPE_DIR_DEV2HOST | USB_RTYPE_TYPE_VENDOR | USB_RTYPE_RECIPIENT_DEVICE) || usbp->setup[1] > ORBWEAVER_REQ_HOST_KEYS) {
         return false;
+    }
+    if (usbp->setup[1] == ORBWEAVER_REQ_HOST_KEYS) {
+        const uint16_t *mask = (const uint16_t *)&usbp->setup[2];
+        host_keys            = mask[0] | (uint32_t)mask[1] << 16;
+        host_asked           = true;
     }
     live[0] = layer_state | default_layer_state;
     for (uint8_t i = 0; i < MATRIX_ROWS; i++) {
@@ -61,6 +76,33 @@ bool usb_vendor_request_kb(USBDriver *usbp) {
     }
     usbSetupTransfer(usbp, live, sizeof(live), NULL);
     return true;
+}
+
+/* Only presses are dropped: a key that went down before the host took it over still has to come up. */
+bool pre_process_record_kb(uint16_t keycode, keyrecord_t *record) {
+    if (record->event.pressed && (host_keys >> (record->event.key.row * MATRIX_COLS + record->event.key.col) & 1)) {
+        return false;
+    }
+    return pre_process_record_user(keycode, record);
+}
+
+static void host_keys_task(void) {
+    static uint16_t timer;
+    if (timer_elapsed(timer) >= ORBWEAVER_HOST_CHECK_MS) {
+        timer = timer_read();
+        if (!host_asked) {
+            host_keys = 0;
+        }
+        host_asked = false;
+    }
+}
+
+void housekeeping_task_kb(void) {
+#ifdef BACKLIGHT_ENABLE
+    breathing_task();
+#endif
+    host_keys_task();
+    housekeeping_task_user();
 }
 
 /*

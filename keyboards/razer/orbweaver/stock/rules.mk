@@ -5,3 +5,4 @@ MCU_LDSCRIPT = LPC11U13_razer_bootloader
 MAGIC_ENABLE = no
 SPACE_CADET_ENABLE = no
 GRAVE_ESC_ENABLE = no
+BOOTMAGIC_ENABLE = no # keyboard.json has it off too, but ../info.json wins; key 01 at plug-in is the bootloader's

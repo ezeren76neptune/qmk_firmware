@@ -90,7 +90,7 @@ Flash layout (24 KiB):
 | Range | Contents |
 |---|---|
 | `0x0000-0x0FFF` | Razer's bootloader (USB `1532:110D`), from the stock flash, with the factory serial number. Patched so that key 01 held while plugging in enters it |
-| `0x1000-0x4FFF` | QMK, linked at 0x1000. The bootloader can only erase and write this range, so QMK must fit in 16 KiB (the default keymap: 15.8 KiB; each extra layer takes 60 bytes, so up to 7 layers fit) |
+| `0x1000-0x4FFF` | QMK, linked at 0x1000. The bootloader can only erase and write this range, so QMK must fit in 16 KiB (the default keymap: 15.9 KiB; each extra layer takes 60 bytes, so up to 6 layers fit) |
 | `0x5000-0x5FFF` | Razer's settings (unused by QMK) and, at `0x5FFC`, the bootloader's marker: `0x12345678` = update in progress (stay in the bootloader), `0x12305670` = done |
 
 The controller board, as photographed:
@@ -162,8 +162,9 @@ Keymap), with the same editor in a window of its own:
     util/linux/install.sh                              # --uninstall removes it
 
 That fetches the libraries the firmware is built from, adds the menu entry for
-the current user and, with `sudo`, the udev rule that allows flashing without
-root (`util/udev/50-razer-orbweaver.rules`). The app runs from this
+the current user, starts the service for application maps (see below) and, with
+`sudo`, adds the udev rules that make all of it work without root
+(`util/udev/50-razer-orbweaver.rules`). The app runs from this
 repository. Without the app, reading and flashing on Linux still need pyusb
 and that rule; the rule's header says how to install it by hand. Tested on
 Fedora 44 (KDE, Wayland) with Docker: reading, building and flashing.
@@ -175,9 +176,34 @@ on. The firmware answers vendor request `0x01` on endpoint 0 (`stock.c`) with 6
 bytes: the active layers as a bit mask, then the held keys of each matrix row.
 Raw HID, the usual way, needs more RAM than this chip has left. The udev rule
 gives you access to that request, so any program you run could see this
-keypad's keys too; leave out its second rule if you do not want the live view.
+keypad's keys too; leave out its second rule if you do not want that, which
+turns off the live view and the application maps.
 Firmware built before this was added needs one flash first. Not on Windows:
 its keyboard driver does not pass vendor requests on.
+
+#### Application maps
+
+On Linux, keys can do something else depending on the application in front. In
+the desktop app, choose an application under **Map**, pick a key and say what
+it does there: press keys together (also mouse buttons), run a sequence of
+keys, pauses and text, run a command, or nothing. "Any application" holds for
+all of them, and an application's own map goes over it. Every other key keeps
+doing what the keypad's own keymap says, and changes work without flashing.
+
+The service `orbweaver-keymap` (`util/linux/orbweaver_apps.py`) does this. It
+sends the keypad a mask of the keys it wants with vendor request `0x02`, every
+4 ms; the keypad ignores presses of those keys, and the service types their
+actions on a virtual keyboard. The mask lapses within half a second without a
+request, so on another computer, or with the service stopped, the keypad is
+back to its own keymap. While no key has an action for the application in
+front, the service does not talk to the keypad at all.
+
+* The application in front comes from KWin, so that needs KDE Plasma; on other
+  desktops only the "Any application" map is used.
+* `type` steps assume a US keyboard layout.
+* The maps are per computer, in `~/.config/orbweaver-keymap/apps.json`.
+* Some online games do not allow macros; that is yours to check.
+* `journalctl --user -u orbweaver-keymap` shows the service's log.
 
 #### Reading the keymap off the keypad
 

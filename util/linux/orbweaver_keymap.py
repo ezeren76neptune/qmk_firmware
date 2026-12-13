@@ -16,6 +16,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import orbweaver_apps  # noqa: E402
 import razer_orbweaver_editor as editor  # noqa: E402
 
 APP_ID = "orbweaver-keymap"
@@ -68,12 +69,12 @@ def main():
     single.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
     single.listen(APP_ID)
 
-    ed = editor.Editor("mine", "auto")
+    ed = editor.Editor("mine", "auto", orbweaver_apps)
     server = editor.Server(("127.0.0.1", 0), editor.make_handler(ed))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     win = Window(ed)
-    win.load(QUrl(f"http://127.0.0.1:{server.server_port}/"))
+    win.load(QUrl(f"http://127.0.0.1:{server.server_port}/?t={ed.token}"))
     win.show()
 
     def raise_window():

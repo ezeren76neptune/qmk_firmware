@@ -35,6 +35,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 REPO = Path(__file__).resolve().parents[1]
 KEYBOARD = "razer/orbweaver/stock"
@@ -43,7 +44,7 @@ FLASHER = REPO / "util" / "razer_orbweaver_usb_flash.py"
 READER = REPO / "util" / "razer_orbweaver_read_keymap.py"
 IMAGE = "ghcr.io/qmk/qmk_cli"
 VOLUME = "qmk_orbweaver"  # Windows: building in a Docker volume is far faster than a bind mount
-MAX_LAYERS = 8  # LAYER_STATE_8BIT
+MAX_LAYERS = 6  # what fits in the 16 KiB; LAYER_STATE_8BIT allows 8
 KEYCODE_RE = re.compile(r"^[A-Za-z0-9_(), |]{1,64}$")
 
 T = "KC_TRNS"
@@ -395,7 +396,11 @@ def live_states():
 # --------------------------------------------------------------------------- web server
 
 class Editor:
-    def __init__(self, keymap, builder_pref):
+    def __init__(self, keymap, builder_pref, apps=None):
+        """apps: util/linux/orbweaver_apps.py, from the desktop app. Application
+        maps can run commands, so then every request needs the token, which only
+        the app's own window gets."""
+        self.apps = apps
         self.keymap = keymap
         self.builder_pref = builder_pref
         self.token = secrets.token_urlsafe(24)
@@ -436,7 +441,9 @@ def make_handler(ed):
         def do_GET(self):
             if not self._host_ok():
                 return self._send(403, {"error": "bad host"})
-            path = self.path.split("?")[0]
+            path, _, query = self.path.partition("?")
+            if ed.apps and not secrets.compare_digest(parse_qs(query).get("t", [""])[0].encode(), ed.token.encode()):
+                return self._send(403, {"error": "forbidden"})
             if path == "/":
                 page = PAGE.replace("__TOKEN__", ed.token).replace("__KEYMAP__", ed.keymap)
                 return self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
@@ -447,6 +454,13 @@ def make_handler(ed):
                     km = {"layers": [list(l) for l in DEFAULT_LAYERS], "exists": False, "error": str(e)}
                 return self._send(200, {"layout": ed.layout, "keymap": ed.keymap, "km": km,
                                         "defaults": DEFAULT_LAYERS, "maxLayers": MAX_LAYERS, "platform": sys.platform})
+            if path == "/api/apps" and ed.apps:
+                try:
+                    config, error = ed.apps.load_config(), None
+                except (OSError, ValueError) as e:
+                    config, error = None, f"{ed.apps.CONFIG}: {e}"
+                return self._send(200, {"config": config, "error": error, "state": ed.apps.read_state(),
+                                        "names": {kc: name for kc, name, _ in ed.apps.KEY_TABLE}})
             if path == "/api/live":
                 return self._live()
             if path == "/api/keypad":
@@ -488,6 +502,12 @@ def make_handler(ed):
             except (ValueError, json.JSONDecodeError):
                 return self._send(400, {"error": "bad request"})
             path = self.path.split("?")[0]
+            if path == "/api/apps" and ed.apps:
+                try:
+                    ed.apps.save_config(body)
+                except (OSError, ValueError) as e:
+                    return self._send(400, {"error": str(e)})
+                return self._send(200, {"saved": True})
             if path == "/api/save" or path == "/api/build":
                 try:
                     layers = validate_layers(body.get("layers"), len(ed.layout))
@@ -570,6 +590,7 @@ PAGE = r"""<!DOCTYPE html>
   --shell:#191b1f; --shell-edge:#33373e; --key:#2a2d33; --key-top:#34383f; --key-soft:#8d95a0; --u:60px; --light:#6cabff; }
 @media (prefers-color-scheme: dark) { :root { --desk:#343a42; --panel:#282d34; --cap:#3a414a; --edge:#505964; --ink:#eef1f4; --soft:#aab3bd; --go:#eef1f4; --go-ink:#1c2126; --bad:#ff9d94; } }
 * { box-sizing:border-box; }
+[hidden] { display:none !important; }
 html, body { height:100%; }
 body { margin:0; font:14px/1.45 system-ui, "Noto Sans", "Segoe UI", sans-serif; background:var(--desk); color:var(--ink); display:grid; grid-template-rows:auto 1fr auto; }
 button, select, input { font:inherit; color:inherit; }
@@ -587,6 +608,14 @@ header { display:flex; flex-wrap:wrap; gap:8px 20px; align-items:center; padding
 #tabs button:hover { border-color:var(--edge); }
 #tabs button[aria-pressed=true] { background:var(--cap); border-color:var(--edge); font-weight:600; }
 #tabs button.live { box-shadow:inset 0 -3px 0 var(--ink); }
+#mapBox { display:flex; align-items:center; gap:8px; }
+select { padding:6px 9px; border:1px solid var(--edge); border-radius:5px; background:var(--cap); max-width:260px; }
+textarea { font:inherit; color:inherit; width:100%; max-width:520px; min-height:130px; padding:8px 10px; border:1px solid var(--edge); border-radius:5px; background:var(--cap); resize:vertical; }
+dialog { width:min(460px, 92vw); padding:20px 22px; color:var(--ink); background:var(--panel); border:1px solid var(--edge); border-radius:9px; }
+dialog::backdrop { background:rgba(0,0,0,.45); }
+dialog h2 { margin-top:0; }
+dialog .chips { margin-bottom:18px; }
+.notice { margin:12px 0 0; padding:9px 12px; border-left:3px solid var(--bad); background:var(--cap); }
 .leds { display:inline-flex; gap:3px; }
 .leds i { width:7px; height:7px; border-radius:50%; border:1px solid var(--soft); }
 .leds i.on { background:var(--c); border-color:var(--c); }
@@ -643,7 +672,7 @@ table { border-spacing:4px 4px; margin-left:-4px; }
 th { font-weight:400; text-align:left; padding-right:10px; }
 td button { padding:3px 11px; }
 form { display:flex; gap:6px; }
-form input { flex:1; max-width:300px; padding:5px 9px; border:1px solid var(--edge); border-radius:5px; background:var(--cap); }
+form input { flex:1; min-width:0; max-width:300px; padding:5px 9px; border:1px solid var(--edge); border-radius:5px; background:var(--cap); }
 
 footer { border-top:1px solid var(--edge); background:var(--panel); }
 #bar { display:flex; align-items:center; gap:16px; padding:9px 18px; min-height:50px; }
@@ -661,8 +690,10 @@ footer { border-top:1px solid var(--edge); background:var(--panel); }
 </style></head>
 <body>
 <header>
+  <label id="mapBox" hidden>Map <select id="map"></select></label>
   <div id="tabs" role="group" aria-label="Layer"></div>
-  <div class="actions">
+  <span id="appNote" class="soft" hidden>Changes work right away, without flashing.</span>
+  <div class="actions" id="actions">
     <button id="read">Read from keypad</button>
     <button id="save">Save</button>
     <button id="flash" class="go">Flash to keypad</button>
@@ -682,6 +713,13 @@ footer { border-top:1px solid var(--edge); background:var(--panel); }
   <section id="pad" aria-label="Keypad"><div id="board"></div></section>
   <section id="side" aria-label="Selected key"></section>
 </main>
+<dialog id="add" aria-labelledby="addTitle">
+  <h2 id="addTitle">Which application?</h2>
+  <div class="chips" id="addList"></div>
+  <form id="addForm"><input id="addId" aria-label="Window class" placeholder="or type its window class, like steam_app_570"><button>Add</button></form>
+  <p class="soft">Not listed? Open the application, then come back here.</p>
+  <button id="addClose">Cancel</button>
+</dialog>
 <footer>
   <div id="bar"><span id="plug" class="soft"></span><span id="msg" role="status"></span>
     <button id="cancel" hidden>Cancel</button><button id="logBtn" aria-expanded="false" aria-controls="log">Show log</button></div>
@@ -691,6 +729,10 @@ footer { border-top:1px solid var(--edge); background:var(--panel); }
 const TOKEN = "__TOKEN__", $ = id => document.getElementById(id);
 let S = null, layers = [], cur = 0, sel = 0, dirty = false, logNext = 0, polling = null, found = false, press = [];
 let held = new Set(), liveLayer = null, liveProblem = null;  // what the keypad reports
+
+// Application maps, only in the Linux desktop app: what /api/apps answers, and which map is
+// being edited: null is the keypad's own keymap, "" the map for any application, else an application id.
+let A = null, map = null;
 
 const LED = ["#6cabff", "#ff7a6e", "#5fdc93"];  // farthest, middle, closest
 const LIGHT = ["#6cabff", "#ff8a7e", "#dc9bff", "#5fdc93", "#5cdde6", "#f3d05a", "#f2f4f6", "#b4bac2"];  // what they mix to, per layer
@@ -733,6 +775,7 @@ const canHold = tap => /^KC_/.test(tap) && L[tap] && tap !== "KC_TRNS" && tap !=
 const keyName = i => { const n = S.layout[i].label; return /^\d+$/.test(n) ? "Key " + n : n || "Key " + i; };
 
 function api(path, body) {
+  if (body === undefined) path += (path.includes("?") ? "&" : "?") + "t=" + TOKEN;
   const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Token": TOKEN }, body: JSON.stringify(body) };
   return fetch(path, opt).then(async r => { const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; });
 }
@@ -761,23 +804,143 @@ const SHELL = '<svg viewBox="-.35 -.35 9.5 7.65" aria-hidden="true">' +
   '<path class="shell" d="M.1 -.33 H4.85 Q5.3 -.3 5.34 .15 L5.5 2.6 Q5.5 4.1 5.25 4.3 Q4.9 4.6 2.5 4.6 Q.1 4.6 -.2 4.3 Q-.38 4.1 -.3 2 L-.28 .1 Q-.25 -.3 .1 -.33Z"/>' +
   '<rect class="well" x="-.1" y="-.1" width="5.14" height="4.14" rx=".14"/><circle class="well" cx="7.22" cy="4.72" r="1.56"/></svg>';
 
+// ---- application maps
+
+const mapKeys = id => id === "" ? A.config.any : A.config.apps.find(a => a.id === id).keys;
+const mapName = id => id === "" ? "any application" : A.config.apps.find(a => a.id === id).name;
+const arrows = s => s.replace(/\bUp$/, "↑").replace(/\bDown$/, "↓").replace(/\bLeft$/, "←").replace(/\bRight$/, "→");
+function actionLabel(a) {
+  if (a.keys !== undefined) return a.keys ? { k: arrows(a.keys).replace(/\+(?=.)/g, "+\u200b"), say: a.keys } : { k: "", h: "nothing", say: "does nothing" };
+  if (a.steps) return { k: "Sequence", h: a.steps.length + (a.steps.length === 1 ? " step" : " steps"), say: "a sequence" };
+  if (a.run !== undefined) return { k: "Run", h: a.run.trim().split(/\s/)[0].split("/").pop(), say: "runs " + (a.run || "nothing yet") };
+  return { k: "", say: "the keypad's own key" };
+}
+// What key i does with the map being edited in force: [action or null, whether this map itself says so]
+function actionOf(i) {
+  const n = S.layout[i].label, own = mapKeys(map)[n], a = own || map !== "" && A.config.any[n] || null;
+  return [a, !!own];
+}
+function saveApps(then) {
+  api("/api/apps", A.config).then(() => say(then || "")).catch(e => {
+    say(e.message, true);
+    // what was not accepted must not block the next change; the text stays in its box to be corrected
+    return api("/api/apps").then(r => { if (r.config) A.config = r.config; });
+  });
+}
+function setAction(a) {
+  const keys = mapKeys(map), n = S.layout[sel].label;
+  if (a) keys[n] = a; else delete keys[n];
+  draw(); saveApps();
+}
+function drawMaps() {
+  $("mapBox").hidden = !A; $("tabs").hidden = $("actions").hidden = map !== null; $("appNote").hidden = map === null;
+  if (!A) return;
+  const opt = (value, text) => el("option", { value, textContent: text, selected: value === (map === null ? "keypad" : "app:" + map) });
+  $("map").replaceChildren(opt("keypad", "On the keypad"), opt("app:", "Any application"), ...A.config.apps.map(a => opt("app:" + a.id, a.name)), opt("add", "Add an application…"));
+}
+function loadApps() {
+  return api("/api/apps").then(r => {
+    if (r.error) return say(r.error, true);
+    A = r; drawMaps();
+  }).catch(() => {});  // not the desktop app
+}
+$("map").onchange = e => {
+  const v = e.target.value;
+  if (v === "add") { drawMaps(); return openAdd(); }
+  map = v === "keypad" ? null : v.slice(4); draw();
+};
+function openAdd() {
+  api("/api/apps").then(r => {
+    A.state = r.state;
+    const have = new Set(["orbweaver-keymap", ...A.config.apps.map(a => a.id.toLowerCase())]);
+    $("addList").replaceChildren(...(r.state ? r.state.seen : []).filter(a => !have.has(a.id.toLowerCase())).map(a => el("button", { title: a.id, onclick: () => addApp(a.id, a.name) }, a.name)));
+    $("addId").value = ""; $("add").showModal();
+  });
+}
+function addApp(id, name) {
+  $("add").close();
+  const old = A.config.apps.find(a => a.id.toLowerCase() === id.toLowerCase());
+  if (!old) A.config.apps.push({ id, name, keys: {} });
+  map = old ? old.id : id; draw();
+  if (!old) saveApps("Added " + name + ". Pick a key and say what it does there.");
+}
+$("addForm").onsubmit = e => { e.preventDefault(); const v = $("addId").value.trim(); if (v) addApp(v, v); };
+$("addClose").onclick = () => $("add").close();
+
+function appsProblem() {
+  const s = A.state;
+  return !s ? "The background service is not running, so these maps do nothing now. Run util/linux/install.sh to start it."
+    : s.problem === "old firmware" ? "The keypad needs newer firmware for this. Choose the map “On the keypad” and flash it once."
+    : s.problem === "denied" ? "No permission to talk to the keypad. Run util/linux/install.sh again." : null;
+}
+
+let editKind = null;  // which editor is open for the selected key, before it has an action of that kind
+function drawAppSide(side) {
+  const n = S.layout[sel].label, own = mapKeys(map)[n], [action] = actionOf(sel), problem = appsProblem();
+  const kindOf = a => !a ? "" : a.keys === "" ? "none" : Object.keys(a)[0], kind = editKind || kindOf(own);
+  const inherits = map !== "" && A.config.any[n];
+  const kindBtn = (k, text, go) => el("button", { onclick: () => { editKind = null; go(); }, data: { "aria-pressed": kind === k } }, text);
+  const open = k => () => { editKind = k; draw(); };
+  const raw = layers[0][sel], says = action && !action.keypad ? actionLabel(action).say : "same as on the keypad (" + (raw === "KC_TRNS" ? "nothing" : label(raw).say) + ")";
+  const parts = [
+    el("p", { id: "what" }, keyName(sel) + " in " + mapName(map) + ": " + says),
+    problem ? el("p", { className: "notice" }, problem) : "",
+    el("h2", {}, "What it does"),
+    el("div", { className: "chips" },
+      kindBtn("", inherits ? "Same as in any application" : "Same as on the keypad", () => setAction(null)),
+      kindBtn("keys", "Press keys", open("keys")), kindBtn("steps", "Run a sequence", open("steps")), kindBtn("run", "Run a command", open("run")),
+      kindBtn("none", "Nothing", () => setAction({ keys: "" })),
+      inherits ? kindBtn("keypad", "Same as on the keypad", () => setAction({ keypad: true })) : ""),
+  ];
+  if (kind === "keys") {
+    const all = own && own.keys ? own.keys.split(/(?<!Num )\+/) : [], MOD = ["Ctrl", "Shift", "Alt", "Super"];
+    const main = all.length ? all[all.length - 1] : "", mods = all.slice(0, -1);
+    const put = (ms, key) => { editKind = "keys"; if (key || ms.length) setAction({ keys: [...MOD.filter(m => ms.includes(m) && m !== key), ...ms.filter(m => !MOD.includes(m)), ...(key ? [key] : [])].join("+") }); };
+    const modsOn = MOD.includes(main) ? [...mods, main] : mods, key = MOD.includes(main) ? "" : main;
+    const btn = (kc, text, style) => { const name = A.names[kc]; return name ? el("button", { title: name, style, onclick: () => MOD.includes(name) ? toggle(name) : put(modsOn, name), data: { "aria-pressed": key === name || modsOn.includes(name), "aria-label": name } }, text || arrows(name)) : ""; };
+    const toggle = m => { const next = modsOn.includes(m) ? modsOn.filter(x => x !== m) : [...modsOn, m]; if (!key && !next.length) { editKind = "keys"; setAction(null); } else put(next, key); };
+    const row = (...codes) => el("div", { className: "chips" }, ...codes.map(c => btn(c)));
+    parts.push(el("h2", {}, "Together with"), el("div", { className: "chips" }, ...MOD.map(m => el("button", { onclick: () => toggle(m), data: { "aria-pressed": modsOn.includes(m) } }, m))),
+      el("h2", {}, "Key"), caps("kbd", KB, true, btn),
+      el("div", { className: "cols" },
+        el("div", { className: "fit" }, el("h2", {}, "Number pad"), caps("num-pad", NUM, false, btn)),
+        el("div", {}, el("h2", {}, "Mouse"), row("MS_BTN1", "MS_BTN2", "MS_BTN3", "MS_BTN4", "MS_BTN5"),
+          el("h2", {}, "Media and apps"), row("KC_MUTE", "KC_VOLD", "KC_VOLU", "KC_MPRV", "KC_MPLY", "KC_MNXT", "KC_MSTP", "KC_CALC", "KC_MAIL", "KC_WHOM", "KC_MYCM"),
+          el("h2", {}, "More function keys"), row(...Array.from({ length: 12 }, (_, i) => "KC_F" + (i + 13))))));
+  } else if (kind === "steps") {
+    const t = el("textarea", { id: "steps", value: own && own.steps ? own.steps.join("\n") : "", spellcheck: false, placeholder: "Ctrl+C\nwait 100\ntype hello", data: { "aria-label": "Steps, one per line" },
+      onchange: () => { const s = t.value.split("\n").map(l => l.trim()).filter(Boolean); if (s.length) setAction({ steps: s }); } });
+    parts.push(el("h2", {}, "Steps"), t, el("p", { className: "soft" }, "One per line: keys to press (Ctrl+C), a pause in milliseconds (wait 100), or text (type hello). It runs once each time you press the key."));
+  } else if (kind === "run") {
+    const c = el("input", { id: "cmd", value: own && own.run || "", spellcheck: false, placeholder: "firefox https://example.com", data: { "aria-label": "Command" } });
+    parts.push(el("h2", {}, "Command"), el("form", { onsubmit: e => { e.preventDefault(); if (c.value.trim()) setAction({ run: c.value.trim() }); } }, c, el("button", {}, "Set")));
+  }
+  if (map !== "") parts.push(el("h2", {}, "This map"), el("button", { onclick: () => {
+    if (!confirm("Remove the map for " + mapName(map) + "?")) return;
+    const name = mapName(map); A.config.apps = A.config.apps.filter(a => a.id !== map); map = null; draw(); saveApps("Removed the map for " + name + ".");
+  } }, "Remove the map for " + mapName(map)));
+  side.replaceChildren(...parts);
+}
+
 function drawBoard() {
   const b = $("board"), at = v => "calc(" + (v + .35) + " * var(--u))", focus = b.contains(document.activeElement);
   b.innerHTML = SHELL;
-  b.style.setProperty("--light", LIGHT[cur]);
+  const on = map === null ? cur : liveLayer ?? 0;  // an application map leaves the layer to the keypad
+  b.style.setProperty("--light", map === null ? LIGHT[cur] : "#ffffff");
   LED.forEach((c, i) => {
-    const d = el("span", { className: "led" + (ledOn(cur, i) ? " on" : ""), style: { left: at(8.78), top: at(4.15 + i * .42) } });
+    const d = el("span", { className: "led" + (ledOn(on, i) ? " on" : ""), style: { left: at(8.78), top: at(4.15 + i * .42) } });
     d.style.setProperty("--c", c); b.append(d);
   });
   S.layout.forEach((k, i) => {
-    const own = layers[cur][i], through = own === "KC_TRNS";
+    const own = (layers[on] || layers[0])[i], [action, mine] = map === null ? [null] : actionOf(i), ours = action && !action.keypad;
+    const through = map === null ? own === "KC_TRNS" : !ours || !mine;
     // a see-through key shows what it falls through to; on the base layer that is nothing
-    const lb = through ? (cur && !/^KC_(TRNS|NO)$/.test(layers[0][i]) ? label(layers[0][i]) : { k: "" }) : own === "KC_NO" ? { k: "" } : label(own);
+    const lb = ours ? actionLabel(action) : own === "KC_TRNS" ? (on && !/^KC_(TRNS|NO)$/.test(layers[0][i]) ? label(layers[0][i]) : { k: "" }) : own === "KC_NO" ? { k: "" } : label(own);
     const size = lb.k.length > 6 ? "long" : lb.k.length > 2 ? "mid" : "";
     b.append(el("button", {
       className: "key" + (through ? " through" : "") + (/^D-pad/.test(k.label) ? " dpad" : "") + (press.includes(i) ? " press" : "") + (held.has(i) ? " down" : ""),
-      title: own, onclick: () => { sel = i; draw(); },
-      data: { "aria-pressed": i === sel, "aria-label": keyName(i) + ": " + label(own).say },
+      title: ours ? lb.say : own, onclick: () => { sel = i; editKind = null; draw(); },
+      data: { "aria-pressed": i === sel, "aria-label": keyName(i) + ": " + (ours ? lb.say : label(own).say) },
       style: { left: at(k.x), top: at(k.y), width: "calc(" + (k.w - .06) + " * var(--u))", height: "calc(" + (k.h - .06) + " * var(--u))" }
     }, /^\d+$/.test(k.label) ? el("small", { className: "num" }, k.label) : "", el("b", { className: size }, lb.k), lb.h ? el("small", {}, lb.h) : ""));
   });
@@ -824,7 +987,7 @@ const NUM = [["KC_NUM", "KC_PSLS", "KC_PAST", "KC_PMNS"], ["KC_P7", "KC_P8", "KC
 function pickBtn(kc, text, style) {
   return el("button", { title: kc, onclick: () => pick(kc), style, data: { "aria-pressed": tapOf(layers[cur][sel]) === kc, "aria-label": label(kc).k } }, text || label(kc).k);
 }
-function caps(cls, rows, gapAfterFirst) {
+function caps(cls, rows, gapAfterFirst, button = pickBtn) {
   const box = el("div", { className: cls });
   rows.forEach((row, r) => {
     let x = 0; const y = r + (gapAfterFirst && r ? .25 : 0);
@@ -832,7 +995,7 @@ function caps(cls, rows, gapAfterFirst) {
       if (typeof c === "number") { x += c; return; }
       const [kc, w = 1, h = 1] = Array.isArray(c) ? c : [c], u = v => "calc(" + v + " * var(--k))";
       const text = kc === "KC_NUM" ? "Lock" : label(kc).k.replace(/^(Num|R) /, "");
-      const b = pickBtn(kc, text, { left: u(x), top: u(y), width: u(w - .08), height: u(h - .08) });
+      const b = button(kc, text, { left: u(x), top: u(y), width: u(w - .08), height: u(h - .08) });
       if (w === 1 && text.length > 3) b.className = "tight";
       box.append(b);
       x += w;
@@ -844,9 +1007,14 @@ const chips = (...codes) => el("div", { className: "chips" }, ...codes.map(c => 
 
 function drawSide() {
   const kc = layers[cur][sel], tap = tapOf(kc), hold = holdOf(kc), side = $("side"), top = side.scrollTop;
-  const active = document.activeElement, back = side.contains(active) ? [...side.querySelectorAll("button, input")].indexOf(active) : -1;
+  const active = document.activeElement, back = side.contains(active) ? [...side.querySelectorAll("button, input, textarea")].indexOf(active) : -1;
   const holdBtn = (h, text) => el("button", { disabled: !canHold(tap), onclick: () => assign(withHold(tap, h)), data: { "aria-pressed": canHold(tap) && hold === h } }, text);
   const raw = el("input", { id: "raw", value: kc, spellcheck: false, data: { "aria-label": "QMK keycode" } });
+  const restore = () => {
+    side.scrollTop = top;
+    if (back >= 0) side.querySelectorAll("button, input, textarea")[back]?.focus({ preventScroll: true });
+  };
+  if (map !== null) { drawAppSide(side); return restore(); }
   side.replaceChildren(
     el("p", { id: "what" }, keyName(sel) + ": " + label(kc).say),
     el("h2", {}, "Tap"), caps("kbd", KB, true),
@@ -867,11 +1035,10 @@ function drawSide() {
     el("h2", {}, "QMK keycode"),
     el("form", { onsubmit: e => { e.preventDefault(); const v = raw.value.replace(/\s+/g, ""); if (v) assign(v); } }, raw, el("button", {}, "Set")),
     el("p", { className: "soft" }, "For anything not shown above, such as LCTL(KC_C) for Ctrl+C."));
-  side.scrollTop = top;
-  if (back >= 0) side.querySelectorAll("button, input")[back]?.focus({ preventScroll: true });
+  restore();
 }
 
-function draw() { drawTabs(); drawBoard(); drawSide(); }
+function draw() { drawMaps(); drawTabs(); drawBoard(); drawSide(); }
 
 // ---- build, flash, read
 
@@ -923,7 +1090,7 @@ function live(e) {
   liveProblem = problem;
   held = new Set(reply ? S.layout.map((_, i) => i).filter(i => { const [r, c] = S.layout[i].matrix; return reply[1 + r] >> c & 1; }) : []);
   liveLayer = reply ? 31 - Math.clz32(reply[0] | 1) : null;
-  if (liveLayer === was) $("board").querySelectorAll(".key").forEach((k, i) => k.classList.toggle("down", held.has(i)));
+  if (liveLayer === was || map !== null && $("side").contains(document.activeElement)) $("board").querySelectorAll(".key").forEach((k, i) => k.classList.toggle("down", held.has(i)));
   else {
     if (liveLayer !== null && liveLayer < layers.length) cur = liveLayer;
     draw();
@@ -933,16 +1100,25 @@ function live(e) {
 let stream = null;
 function watch() {  // only while the window can be seen
   if (document.hidden) { if (stream) stream.close(); stream = null; }
-  else if (!stream) { stream = new EventSource("/api/live"); stream.onmessage = live; }
+  else if (!stream) { stream = new EventSource("/api/live?t=" + TOKEN); stream.onmessage = live; }
 }
 document.addEventListener("visibilitychange", watch);
 // The keypad types into this page as well: without this its Space would press the button you last clicked.
 document.addEventListener("click", e => { if (e.detail && document.activeElement.matches("button, summary")) document.activeElement.blur(); });
 
+function usedMap() {
+  const s = A && A.state, app = s && !s.problem && A.config.apps.find(a => a.id.toLowerCase() === s.app.toLowerCase());
+  return app ? ", using the map for " + app.name : "";
+}
+
 function checkPlug() {
   api("/api/keypad").then(r => {
-    $("plug").textContent = { qmk: { "old firmware": "Keypad connected. Flash it once to see key presses here.", denied: "Keypad connected. Run util/linux/install.sh again to see key presses here." }[liveProblem] || "Keypad connected" + (liveLayer === null ? "" : ", on layer " + liveLayer), bootloader: "Keypad ready to flash", none: "Keypad not connected" }[r.keypad] || "";
+    $("plug").textContent = { qmk: { "old firmware": "Keypad connected. Flash it once to see key presses here.", denied: "Keypad connected. Run util/linux/install.sh again to see key presses here." }[liveProblem] || "Keypad connected" + (liveLayer === null ? "" : ", on layer " + liveLayer) + usedMap(), bootloader: "Keypad ready to flash", none: "Keypad not connected" }[r.keypad] || "";
     $("plug").className = r.keypad === "none" ? "soft" : "soft in";
+  }).catch(() => {});
+  if (A) api("/api/apps").then(r => {
+    const before = A && appsProblem(); A.state = r.state;
+    if (map !== null && appsProblem() !== before && !$("side").contains(document.activeElement)) draw();
   }).catch(() => {});
 }
 
@@ -989,7 +1165,7 @@ function closeWarning() {
   return polling ? "The keypad is being built for, read or flashed. Stop that and quit?" : dirty ? "Quit without saving your changes?" : "";
 }
 window.addEventListener("beforeunload", e => { if (closeWarning()) { e.preventDefault(); e.returnValue = ""; } });
-load().then(() => { checkPlug(); setInterval(checkPlug, 2000); watch(); }).catch(e => say("Could not load: " + e.message, true));
+load().then(() => { return loadApps(); }).then(() => { checkPlug(); setInterval(checkPlug, 2000); watch(); }).catch(e => say("Could not load: " + e.message, true));
 </script>
 </body></html>
 """

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Adds "Orbweaver Keymap" to the application menu of the current user, and
 # (with sudo, only if it is not there yet) the udev rule that lets you flash
-# the keypad without root. The app runs from this repository, so keep it.
+# the keypad and use application maps without root. It also starts the service
+# for those maps (orbweaver_apps.py) now and at login. The app runs from this repository, so keep it.
 #
 #   util/linux/install.sh
 #   util/linux/install.sh --uninstall
@@ -9,13 +10,16 @@ set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 desktop=$data/applications/orbweaver-keymap.desktop
+unit=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/orbweaver-keymap.service
 icon=$data/icons/hicolor/256x256/apps/orbweaver-keymap.png
 rule=/etc/udev/rules.d/50-razer-orbweaver.rules
 
 if [ "${1:-}" = --uninstall ]; then
-    rm -f "$desktop" "$icon"
+    systemctl --user disable --now orbweaver-keymap 2>/dev/null || true
+    rm -f "$desktop" "$icon" "$unit"
+    systemctl --user daemon-reload
     if [ -e "$rule" ]; then sudo rm "$rule"; fi
-    echo "Removed. Your keymap and this repository are still here."
+    echo "Removed. Your keymap, your application maps (~/.config/orbweaver-keymap) and this repository are still here."
     exit 0
 fi
 
@@ -34,7 +38,7 @@ fi
 # the libraries this firmware is built from
 git -C "$repo" submodule update --init --depth 1 lib/chibios lib/chibios-contrib lib/printf lib/lufa
 
-mkdir -p "$(dirname "$desktop")" "$(dirname "$icon")"
+mkdir -p "$(dirname "$desktop")" "$(dirname "$icon")" "$(dirname "$unit")"
 # the largest image in the Windows .ico is a 256 px PNG
 python3 - "$repo/util/windows/orbweaver_keymap.ico" "$icon" <<'PY'
 import sys
@@ -55,10 +59,33 @@ EOF
 update-desktop-database "$data/applications" 2>/dev/null || true
 
 if ! cmp -s "$repo/util/udev/50-razer-orbweaver.rules" "$rule"; then
-    echo "Adding the udev rule for flashing and live view without root ($rule):"
+    echo "Adding the udev rule for flashing, live view and application maps without root ($rule):"
     sudo install -m 644 "$repo/util/udev/50-razer-orbweaver.rules" "$rule"
     sudo udevadm control --reload-rules
     sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=1532
     sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=feed
+    sudo modprobe uinput
+    sudo udevadm trigger --sysname-match=uinput
+    sudo udevadm settle
 fi
+
+cat > "$unit" <<EOF
+[Unit]
+Description=Application maps for the Razer Orbweaver
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=python3 -u "$repo/util/linux/orbweaver_apps.py"
+Restart=on-failure
+RestartSec=3
+# leave programs that keys have started running
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable -q orbweaver-keymap
+systemctl --user restart orbweaver-keymap
 echo "Installed. Open \"Orbweaver Keymap\" from your application menu."

@@ -10,3 +10,8 @@ SUBSYSTEMS=="usb", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="110d", TAG+="uacc
 # The keypad running QMK, FEED:0113: lets the keymap editor show held keys and
 # the active layer. It also lets any program you run see this keypad's keys.
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="feed", ATTR{idProduct}=="0113", TAG+="uaccess", MODE="0660", GROUP="plugdev"
+
+# Application maps (util/linux/orbweaver_apps.py) type on a virtual keyboard.
+# This lets any program you run do the same. Steam and KDE Connect install a
+# rule like it.
+KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", TAG+="uaccess"
