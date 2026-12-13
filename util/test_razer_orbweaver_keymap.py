@@ -1,9 +1,9 @@
-"""python3 util/test_razer_orbweaver_read_keymap.py"""
+"""python3 util/test_razer_orbweaver_keymap.py"""
 
 import struct
 
 import razer_orbweaver_editor as editor
-import razer_orbweaver_read_keymap as reader
+import razer_orbweaver_keymap as reader
 
 
 def image(layers):
@@ -22,10 +22,30 @@ for data in (b"\xFF" * 0x1000, image(raw)[:-80]):  # not this firmware; no end o
     except reader.FlashError:
         pass
 
+# the same layers at the fixed place, with the rest of it blank
+keymap = reader.KEYMAP_MARK + b"".join(struct.pack("<30H", *layer) for layer in raw)
+fixed = (b"\x5A" * (reader.KEYMAP_AT - reader.APP_BASE) + keymap).ljust(reader.APP_END - reader.APP_BASE, b"\xFF")
+assert reader.read_layers(reader.FileFlash(fixed), log=lambda m: None) == raw
+full = fixed[:-len(keymap.ljust(424))] + reader.KEYMAP_MARK + b"\x04\x00" * 210
+assert len(full) == 0x4000 and len(reader.read_layers(reader.FileFlash(full), log=lambda m: None)) == 7
+
+# what the keypad answers: a saved keymap (512 bytes, with its number of layers) or the built-in one
+saved = struct.pack("<90H", *[k for layer in raw for k in layer]).ljust(420, b"\x01") + struct.pack("<I", 3)
+assert reader._unpack(saved.ljust(512, b"\xFF")) == raw and reader._unpack(saved[:180]) == raw
+
 names = reader.keycode_names()
 for value, name in {0x0001: "KC_TRNS", 0x0048: "KC_PAUS", 0x7C00: "QK_BOOT", 0x0306: "LCTL(LSFT(KC_C))", 0x1106: "RCTL(KC_C)",
                     0x2129: "LCTL_T(KC_ESC)", 0x3229: "RSFT_T(KC_ESC)", 0x2329: "MT(MOD_LCTL|MOD_LSFT,KC_ESC)",
                     0x4335: "LT(3,KC_GRV)", 0x5221: "MO(1)", 0x52C2: "TT(2)", 0x5F12: "0x5F12"}.items():
     assert reader.keycode(value, names) == name, (hex(value), reader.keycode(value, names))
     editor.validate_layers([[name] * 26], 26)  # the editor takes what the reader gives
+    assert reader.keycode_value(name, reader._keycodes()[0]) == value
+for text in ("KC_BANANA", "MEH(KC_A)", "LT(1,LCTL(KC_A))", "LT(99,KC_A)", "TO(x)"):
+    try:
+        reader.keycode_value(text, reader._keycodes()[0])
+        raise SystemExit(f"{text} should have been refused")
+    except ValueError:
+        pass
+layers = editor.DEFAULT_LAYERS
+assert reader.to_layout(reader.to_matrix(layers)) == layers
 print("ok")

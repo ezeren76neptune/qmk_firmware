@@ -5,6 +5,9 @@
  *   flash  : 0x00001000, 16 KiB. The bootloader only erases and writes
  *            0x1000-0x4FFF; 0x5000-0x5FFF holds Razer's settings and, at
  *            0x5FFC, the "application valid" marker (0x12305670).
+ *            Its last 424 bytes are the keymap: "KMAP", then room for 7
+ *            layers, which is what the keymap LEDs can show. At a fixed place,
+ *            util/razer_orbweaver_keymap.py can find it through the bootloader.
  *   SRAM0  : 0x100000C8 .. top - 32.
  *            - 0x10000000-0x100000C7: the bootloader copies the first 0xC4
  *              bytes of the application (its vector table) here, and the
@@ -15,8 +18,8 @@
  *   USB RAM: 0x20004000, 2 KiB, managed directly by the ChibiOS USB LLD.
  */
 MEMORY {
-    flash0  : org = 0x00001000, len = 16k
-    flash1  : org = 0x00000000, len = 0
+    flash0  : org = 0x00001000, len = 16k - 424
+    flash1  : org = 0x00005000 - 424, len = 424
     flash2  : org = 0x00000000, len = 0
     flash3  : org = 0x00000000, len = 0
     flash4  : org = 0x00000000, len = 0
@@ -62,5 +65,15 @@ Vector1C = (0 -
         (BusFault_Handler + 1) +
         (UsageFault_Handler + 1))
     );
+
+SECTIONS
+{
+    .keymaps : {
+        LONG(0x50414D4B)
+        KEEP(*(.rodata.keymaps))
+        FILL(0xFFFF)
+        . = 424;
+    } > flash1
+}
 
 INCLUDE rules.ld

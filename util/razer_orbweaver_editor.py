@@ -14,7 +14,7 @@ nothing else. Building needs one of:
 Flashing goes through util/razer_orbweaver_usb_flash.py: on Windows it uses
 Razer's WinUSB driver (installed with Synapse), on Linux pyusb plus
 util/udev/50-razer-orbweaver.rules. Reading goes through
-util/razer_orbweaver_read_keymap.py and needs the same.
+util/razer_orbweaver_keymap.py and needs the same.
 
 usage: python util/razer_orbweaver_editor.py [--keymap mine] [--port 8765]
                                              [--builder auto|qmk|docker] [--no-browser]
@@ -37,14 +37,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
 
+import razer_orbweaver_keymap as keypad_keymap
+
 REPO = Path(__file__).resolve().parents[1]
 KEYBOARD = "razer/orbweaver/stock"
 KB_DIR = REPO / "keyboards" / "razer" / "orbweaver" / "stock"
 FLASHER = REPO / "util" / "razer_orbweaver_usb_flash.py"
-READER = REPO / "util" / "razer_orbweaver_read_keymap.py"
+READER = REPO / "util" / "razer_orbweaver_keymap.py"
 IMAGE = "ghcr.io/qmk/qmk_cli"
 VOLUME = "qmk_orbweaver"  # Windows: building in a Docker volume is far faster than a bind mount
-MAX_LAYERS = 7  # the most the keypad's three LEDs can show
+MAX_LAYERS = keypad_keymap.SAVED_LAYERS  # the most the keypad's three LEDs can show
 KEYCODE_RE = re.compile(r"^[A-Za-z0-9_(), |]{1,64}$")
 
 T = "KC_TRNS"
@@ -211,9 +213,10 @@ def build_qmk(job, keymap):
 
 
 def build_docker_bind(job, keymap):
-    """Linux / macOS: bind-mount the repo; output lands in it directly."""
+    """Linux / macOS: bind-mount the repo; output lands in it directly. With --init,
+    cancelling reaches make in the container."""
     user = [] if not hasattr(os, "getuid") else ["-u", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
-    rc = run_streamed(job, ["docker", "run", "--rm", "-v", f"{REPO}:/qmk_firmware", "-w", "/qmk_firmware", *user,
+    rc = run_streamed(job, ["docker", "run", "--rm", "--init", "-v", f"{REPO}:/qmk_firmware", "-w", "/qmk_firmware", *user,
                             IMAGE, "make", f"{KEYBOARD}:{keymap}", "SKIP_GIT=yes"])
     return rc == 0
 
@@ -271,7 +274,7 @@ def build_docker_volume(job, keymap):
     job.log(f"syncing {len(changed)} changed files into the build volume")
     if not tar_into_volume(job, changed, "sync"):
         return False
-    if run_streamed(job, ["docker", "run", "--rm", "-v", f"{VOLUME}:/qmk_firmware", "-w", "/qmk_firmware",
+    if run_streamed(job, ["docker", "run", "--rm", "--init", "-v", f"{VOLUME}:/qmk_firmware", "-w", "/qmk_firmware",
                           IMAGE, "make", f"{KEYBOARD}:{keymap}", "SKIP_GIT=yes"]) != 0:
         return False
     out = subprocess.run(["docker", "run", "--rm", "-v", f"{VOLUME}:/qmk_firmware", IMAGE, "cat",
@@ -292,7 +295,7 @@ def build(job, builder, keymap):
         ok = build_docker_bind(job, keymap)
     out = REPO / bin_name(keymap)
     if ok and out.exists():
-        job.log(f"firmware: {out} ({out.stat().st_size} bytes of 16384)")
+        job.log(f"firmware: {out}")
         return out
     if any("overflowed" in l for l in job.lines[-40:]):
         job.log("The firmware no longer fits in the 16 KiB Razer's bootloader can write. "
@@ -520,9 +523,22 @@ def make_handler(ed):
                     return self._send(409, {"error": "a build is already running"})
                 ed.start(run_job, ed.keymap, ed.builder_pref, bool(body.get("flash", True)))
                 return self._send(200, {"started": True})
+            if path == "/api/send":
+                # at once if the keypad can save it, else the page goes on to build and flash
+                try:
+                    layers = validate_layers(body.get("layers"), len(ed.layout))
+                    save_keymap(ed.keymap, layers)
+                    return self._send(200, {"sent": keypad_keymap.send_layers(layers), "why": None})
+                except keypad_keymap.FlashError as e:
+                    return self._send(502, {"error": str(e)})
+                except ValueError as e:
+                    return self._send(200, {"sent": False, "why": str(e)})
             if path == "/api/read":
                 if ed.job.state == "running":
                     return self._send(409, {"error": "a build is already running"})
+                layers = keypad_keymap.keypad_layers()
+                if layers:
+                    return self._send(200, {"layers": layers})
                 ed.start(run_read_job, len(ed.layout))
                 return self._send(200, {"started": True})
             if path == "/api/cancel":
@@ -698,7 +714,7 @@ footer { border-top:1px solid var(--edge); background:var(--panel); }
   <div class="actions" id="actions">
     <button id="read">Read from keypad</button>
     <button id="save">Save</button>
-    <button id="flash" class="go">Flash to keypad</button>
+    <button id="send" class="go">Send to keypad</button>
     <details id="more"><summary>More</summary><div>
       <button id="addLayer">Add a layer</button>
       <button id="delLayer">Remove the last layer</button>
@@ -706,6 +722,7 @@ footer { border-top:1px solid var(--edge); background:var(--panel); }
       <button id="defaults">Start over from the defaults</button>
       <button id="import">Import a keymap.json</button>
       <button id="export">Export a keymap.json</button>
+      <button id="flash">Build and flash the firmware</button>
       <button id="build">Build without flashing</button>
     </div></details>
     <input type="file" id="file" accept=".json,application/json" hidden>
@@ -872,7 +889,7 @@ $("addClose").onclick = () => $("add").close();
 function appsProblem() {
   const s = A.state;
   return !s ? "The background service is not running, so these maps do nothing now. Run util/linux/install.sh to start it."
-    : s.problem === "old firmware" ? "The keypad needs newer firmware for this. Choose the map “On the keypad” and flash it once."
+    : s.problem === "old firmware" ? "The keypad needs newer firmware for this. Choose the map “On the keypad” and press “Send to keypad” once."
     : s.problem === "denied" ? "No permission to talk to the keypad. Run util/linux/install.sh again." : null;
 }
 
@@ -1093,13 +1110,15 @@ function draw() { drawMaps(); drawTabs(); drawBoard(); drawSide(); }
 // ---- build, flash, read
 
 function busy(on) {
-  ["flash", "build", "read"].forEach(id => $(id).disabled = on);
+  ["send", "flash", "build", "read"].forEach(id => $(id).disabled = on);
   $("cancel").hidden = !on;
 }
 function showLog(on) { $("log").hidden = !on; $("logBtn").textContent = on ? "Hide log" : "Show log"; $("logBtn").setAttribute("aria-expanded", on); }
 function setPress(keys) { if (String(keys) !== String(press)) { press = keys; drawBoard(); } }
 
 let asked = 0, missing = false;  // when the keypad was told to start its bootloader; whether it was not there at first
+let cancelled = false;
+let buildNote = "";  // why a keymap that was to be sent gets built instead
 let route = null;  // another way into the bootloader, if the keymap shown is what the keypad has
 function poll(kind) {
   api("/api/job?since=" + logNext).then(j => {
@@ -1110,7 +1129,7 @@ function poll(kind) {
     if (!asked && j.lines.some(l => l.startsWith("asked the keypad"))) asked = performance.now();
     if (j.lines.some(l => l.startsWith("waiting up to"))) missing = true;
     if (j.state === "running") {
-      if (j.step !== "waiting for the bootloader") return say("Building the firmware. This takes about half a minute.");
+      if (j.step !== "waiting for the bootloader") return say(buildNote + "Building the firmware. This takes about half a minute.");
       const waiting = !found && (!missing || asked && performance.now() - asked < 8000);  // it takes about a second
       setPress(found || waiting ? [] : [0]);
       if (found) say(kind === "read" ? "Reading. Leave the keypad plugged in." : "Flashing. Leave the keypad plugged in.");
@@ -1119,22 +1138,40 @@ function poll(kind) {
       return;
     }
     clearInterval(polling); polling = null; busy(false); setPress([]);
-    if (j.state === "done" && kind === "read") {
-      const same = JSON.stringify(j.layers) === JSON.stringify(layers);
-      layers = j.layers; cur = Math.min(cur, layers.length - 1);
-      if (!same) setDirty(true);
-      draw(); say(same ? "The keypad has this same keymap." : "This is the keymap on your keypad. Save to keep it.");
-    } else if (j.state === "done") say(kind === "flash" ? "Flashed. The keypad is restarting with this keymap." : "Built. The firmware is ready to flash.");
+    if (j.state === "done" && kind === "read") showRead(j.layers);
+    else if (j.state === "done") say(kind === "flash" ? "Flashed. The keypad is restarting with this keymap." : "Built. The firmware is ready to flash.");
+    else if (cancelled) say("Cancelled.");
     else { const why = log.textContent.match(/^error: (.*)$/m); say(why ? why[1] : kind === "read" ? "The keymap could not be read. The log says why." : "That did not work. The log says why.", true); showLog(true); }
   }).catch(e => { clearInterval(polling); polling = null; busy(false); setPress([]); say("Lost contact with the editor program: " + e.message, true); });
 }
 
+function showRead(read) {
+  const same = JSON.stringify(read) === JSON.stringify(layers);
+  layers = read; cur = Math.min(cur, layers.length - 1);
+  if (!same) setDirty(true);
+  draw(); say(same ? "The keypad has this same keymap." : "This is the keymap on your keypad. Save to keep it.");
+}
+
+function send() {
+  busy(true); $("cancel").hidden = true; say("Sending.");
+  api("/api/send", { layers }).then(r => {
+    setDirty(false); busy(false);
+    if (r.sent) return say("Sent. The keypad uses this keymap now.");
+    buildNote = r.why ? "This keymap needs a build: " + r.why + ". " : "";
+    start("flash");
+  }).catch(e => { busy(false); say(e.message, true); });
+}
+
 function start(kind) {
-  $("more").open = false; $("log").textContent = ""; logNext = 0; found = missing = false; asked = 0; busy(true);
+  $("more").open = false; $("log").textContent = ""; logNext = 0; found = missing = cancelled = false; asked = 0; busy(true);
   const r = bootRoute(); route = r && "if this keymap is already on it, " + r;
   say(kind === "read" ? "Looking for the keypad." : "Saving and building.");
   (kind === "read" ? api("/api/read", {}) : api("/api/build", { layers, flash: kind === "flash" }))
-    .then(() => { if (kind !== "read") setDirty(false); polling = setInterval(() => poll(kind), 600); })
+    .then(r => {
+      if (r.layers) { busy(false); return showRead(r.layers); }
+      if (kind !== "read") setDirty(false);
+      polling = setInterval(() => poll(kind), 600);
+    })
     .catch(e => { say(e.message, true); busy(false); });
 }
 
@@ -1169,7 +1206,7 @@ function usedMap() {
 
 function checkPlug() {
   api("/api/keypad").then(r => {
-    $("plug").textContent = { qmk: { "old firmware": "Keypad connected. Flash it once to see key presses here.", denied: "Keypad connected. Run util/linux/install.sh again to see key presses here." }[liveProblem] || "Keypad connected" + (liveLayer === null ? "" : ", on layer " + liveLayer) + usedMap(), bootloader: "Keypad ready to flash", none: "Keypad not connected" }[r.keypad] || "";
+    $("plug").textContent = { qmk: { "old firmware": "Keypad connected. Press “Send to keypad” once to see key presses here.", denied: "Keypad connected. Run util/linux/install.sh again to see key presses here." }[liveProblem] || "Keypad connected" + (liveLayer === null ? "" : ", on layer " + liveLayer) + usedMap(), bootloader: "Keypad ready to flash", none: "Keypad not connected" }[r.keypad] || "";
     $("plug").className = r.keypad === "none" ? "soft" : "soft in";
   }).catch(() => {});
   if (A) api("/api/apps").then(r => {
@@ -1190,12 +1227,13 @@ function load() {
 
 const menu = (id, fn) => $(id).onclick = () => { $("more").open = false; fn(); };
 const replace = ls => { layers = ls; cur = 0; setDirty(true); draw(); };
-$("save").onclick = () => api("/api/save", { layers }).then(() => { setDirty(false); say("Saved. Flash it to use it on the keypad."); }).catch(e => say(e.message, true));
+$("save").onclick = () => api("/api/save", { layers }).then(() => { setDirty(false); say("Saved on this computer. Send it to use it on the keypad."); }).catch(e => say(e.message, true));
 $("read").onclick = () => { if (!dirty || confirm("Reading replaces your unsaved changes. Continue?")) start("read"); };
-$("flash").onclick = () => start("flash");
-$("cancel").onclick = () => api("/api/cancel", {});
+$("send").onclick = send;
+$("cancel").onclick = () => { cancelled = true; api("/api/cancel", {}); };
 $("logBtn").onclick = () => showLog($("log").hidden);
-menu("build", () => start("build"));
+menu("flash", () => { buildNote = ""; start("flash"); });
+menu("build", () => { buildNote = ""; start("build"); });
 menu("revert", () => { if (confirm("Throw away your unsaved changes?")) load(); });
 menu("defaults", () => { if (confirm("Replace every layer with the default keymap?")) replace(S.defaults.map(l => l.slice())); });
 menu("addLayer", () => { layers.push(Array(S.layout.length).fill("KC_TRNS")); cur = layers.length - 1; setDirty(true); draw(); });

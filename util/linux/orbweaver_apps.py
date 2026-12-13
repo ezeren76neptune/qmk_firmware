@@ -417,7 +417,7 @@ class Service:
         dev = None
 
         def ask(mask):
-            return dev.ctrl_transfer(0xC0, 0x02, mask & 0xFFFF, mask >> 16, 6, timeout=200)
+            return dev.ctrl_transfer(0xC0, 0x02, mask & 0xFFFF, mask >> 16, 6, timeout=1000)  # saving a keymap can take the keypad 0.1 s
 
         def give_back():
             # at once: until its mask lapses the keypad would go on ignoring these keys

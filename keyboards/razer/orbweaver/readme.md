@@ -63,13 +63,13 @@ plugging in, or double-tap reset.
 
 QMK running on the keypad's original controller board, behind Razer's own USB
 bootloader, using the LPC11Uxx support added to `platforms/chibios` in this
-fork (ChibiOS-Contrib HAL, transient EEPROM because the LPC11U1x has none).
+fork (ChibiOS-Contrib HAL, with QMK's settings kept in flash because the LPC11U1x has no EEPROM).
 
 Tested on hardware (2026-11-20/21): it enumerates as `FEED:0113` "Orbweaver
 (QMK)", all 26 keys work (20 main keys and the thumb module), the backlight
 and the keymap LEDs work, and updates go over USB (FN + key 05, then
 `util/razer_orbweaver_usb_flash.py`; the keypad restarts into the new QMK by
-itself). Settings changed at runtime are lost at power-off.
+itself). The backlight level and other settings survive unplugging.
 
 * **Keymap LEDs:** the row of three LEDs on the thumb module shows the highest
   active layer + 1 in binary: farthest (blue) = 1, middle (red) = 2, closest
@@ -90,8 +90,8 @@ Flash layout (24 KiB):
 | Range | Contents |
 |---|---|
 | `0x0000-0x0FFF` | Razer's bootloader (USB `1532:110D`), from the stock flash, with the factory serial number. Patched so that key 01 held while plugging in enters it |
-| `0x1000-0x4FFF` | QMK, linked at 0x1000. The bootloader can only erase and write this range, so QMK must fit in 16 KiB (the default keymap: 15.3 KiB; each extra layer takes 60 bytes, so all 7 layers the keymap LEDs can show fit) |
-| `0x5000-0x5FFF` | Razer's settings (unused by QMK) and, at `0x5FFC`, the bootloader's marker: `0x12345678` = update in progress (stay in the bootloader), `0x12305670` = done |
+| `0x1000-0x4FFF` | QMK, linked at 0x1000. The bootloader can only erase and write this range, so QMK must fit in 16 KiB. The last 424 bytes are the keymap it was built with, with room for the 7 layers the keymap LEDs can show; about 140 bytes are free |
+| `0x5000-0x5FFF` | Seven slots for keymaps saved from the computer, each with QMK's settings (Razer's own settings were here), and, at `0x5FFC`, the bootloader's marker: `0x12345678` = update in progress (stay in the bootloader), `0x12305670` = done |
 
 The controller board, as photographed:
 
@@ -130,7 +130,9 @@ D-pad on the fifth column). Razer's LED ids match OpenRazer's: backlight
 the keymap that is on it. Click a key, pick its
 keycode (letters, symbols, modifiers, F-keys, media, backlight, layer keys,
 tap/hold keys, or any QMK keycode typed in), or tick the box above the picker
-and press the key or combination on another keyboard, then **Flash to keypad**. It saves
+and press the key or combination on another keyboard, then **Send to keypad**. On Linux that takes a moment and
+needs no build (see "Saving a keymap" below). Elsewhere, with older firmware on the keypad, or for a
+keycode that only the compiler understands, it builds and flashes the firmware instead. It saves
 `keyboards/razer/orbweaver/stock/keymaps/mine/keymap.json` (the keymap.json
 format QMK Configurator uses; `--keymap NAME` picks another folder), builds
 it, puts the keypad in its bootloader and writes it over USB; where the
@@ -208,22 +210,36 @@ front, the service does not talk to the keypad at all.
 * Some online games do not allow macros; that is yours to check.
 * `journalctl --user -u orbweaver-keymap` shows the service's log.
 
-#### Reading the keymap off the keypad
+#### Saving a keymap, and reading it back
 
-    python3 util/razer_orbweaver_read_keymap.py [-o keymap.json]
+    python3 util/razer_orbweaver_keymap.py --send keymap.json
+    python3 util/razer_orbweaver_keymap.py [-o keymap.json]
 
-or **Read from keypad** in the editor, with the keypad in its bootloader. The
-bootloader cannot send flash contents, but it can compare them with data it is
-sent, so the tool finds each byte of the keymap by asking. It takes about 10
-seconds and does not erase or change the firmware; at the end it restarts the
-keypad. It works for firmware built from this repository, and is tested on
-Linux only. `--bin FILE` reads
-the keymap out of a built firmware file instead.
+or **Send to keypad** and **Read from keypad** in the editor (Linux). The
+running firmware does both through vendor requests (`0x04` and `0x80`-`0xFF`,
+`stock.c`), without a build or the bootloader. A saved keymap goes to the next
+of seven slots in the last flash sector, and the last slot with a correct
+checksum is used, so one that was cut short is ignored. This chip can only
+erase the whole sector, which happens when the slots are full. Losing power
+during that erase loses the saved keymap, not the keypad: it starts with the
+keymap it was built with.
+
+Flashing a firmware makes saved keymaps void, so the keymap in the new
+firmware counts. So does starting the bootloader from QMK and leaving it
+without flashing: send the keymap again after that. QMK's settings are saved in the same slots, once no key has
+been pressed for 10 seconds.
+
+Firmware from before this can still be read, through the bootloader. That
+cannot send flash contents, but it can compare them with data it is sent, so
+the tool finds each byte of the keymap by asking, in about 10 seconds, and
+then restarts the keypad. `--bin FILE` reads the keymap out of a built
+firmware file instead. All of this is tested on Linux only.
 
 Wear: NXP rates this flash for at least 10,000 erase cycles (typically
 100,000; LPC11U1x data sheet, Table 10). An update erases each sector once
-and typing never writes to flash, so that is 10,000 updates. Starting the
-bootloader from QMK erases one sector too, so reading the keymap counts as well.
+and typing never writes to flash, so that is 10,000 updates. The sector for
+saved keymaps is erased once per seven saves, and whenever QMK starts the
+bootloader.
 
 #### Updating over USB (after the one-time setup below)
 

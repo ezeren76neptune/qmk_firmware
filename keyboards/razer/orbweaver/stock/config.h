@@ -20,3 +20,6 @@
 /* Size: QMK has to fit in the 16 KiB the Razer bootloader can write. */
 #define NO_ACTION_ONESHOT
 #define LAYER_STATE_8BIT
+
+/* For the EEPROM driver in stock.c: at least EECONFIG_SIZE, in whole words. */
+#define EEPROM_SIZE 40
