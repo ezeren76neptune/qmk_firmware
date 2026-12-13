@@ -611,6 +611,8 @@ header { display:flex; flex-wrap:wrap; gap:8px 20px; align-items:center; padding
 #mapBox { display:flex; align-items:center; gap:8px; }
 select { padding:6px 9px; border:1px solid var(--edge); border-radius:5px; background:var(--cap); max-width:260px; }
 textarea { font:inherit; color:inherit; width:100%; max-width:520px; min-height:130px; padding:8px 10px; border:1px solid var(--edge); border-radius:5px; background:var(--cap); resize:vertical; }
+#listen { display:flex; gap:8px; align-items:center; margin-top:10px; width:fit-content; cursor:pointer; }
+#listen input { width:17px; height:17px; margin:0; accent-color:var(--ink); }
 dialog { width:min(460px, 92vw); padding:20px 22px; color:var(--ink); background:var(--panel); border:1px solid var(--edge); border-radius:9px; }
 dialog::backdrop { background:rgba(0,0,0,.45); }
 dialog h2 { margin-top:0; }
@@ -810,7 +812,7 @@ const mapKeys = id => id === "" ? A.config.any : A.config.apps.find(a => a.id ==
 const mapName = id => id === "" ? "any application" : A.config.apps.find(a => a.id === id).name;
 const arrows = s => s.replace(/\bUp$/, "↑").replace(/\bDown$/, "↓").replace(/\bLeft$/, "←").replace(/\bRight$/, "→");
 function actionLabel(a) {
-  if (a.keys !== undefined) return a.keys ? { k: arrows(a.keys).replace(/\+(?=.)/g, "+\u200b"), say: a.keys } : { k: "", h: "nothing", say: "does nothing" };
+  if (a.keys !== undefined) return a.keys ? { k: arrows(a.keys), say: a.keys } : { k: "", h: "nothing", say: "does nothing" };
   if (a.steps) return { k: "Sequence", h: a.steps.length + (a.steps.length === 1 ? " step" : " steps"), say: "a sequence" };
   if (a.run !== undefined) return { k: "Run", h: a.run.trim().split(/\s/)[0].split("/").pop(), say: "runs " + (a.run || "nothing yet") };
   return { k: "", say: "the keypad's own key" };
@@ -892,6 +894,7 @@ function drawAppSide(side) {
       kindBtn("none", "Nothing", () => setAction({ keys: "" })),
       inherits ? kindBtn("keypad", "Same as on the keypad", () => setAction({ keypad: true })) : ""),
   ];
+  if (kind !== "steps" && kind !== "run") parts.splice(1, 0, listenBox());
   if (kind === "keys") {
     const all = own && own.keys ? own.keys.split(/(?<!Num )\+/) : [], MOD = ["Ctrl", "Shift", "Alt", "Super"];
     const main = all.length ? all[all.length - 1] : "", mods = all.slice(0, -1);
@@ -942,7 +945,7 @@ function drawBoard() {
       title: ours ? lb.say : own, onclick: () => { sel = i; editKind = null; draw(); },
       data: { "aria-pressed": i === sel, "aria-label": keyName(i) + ": " + (ours ? lb.say : label(own).say) },
       style: { left: at(k.x), top: at(k.y), width: "calc(" + (k.w - .06) + " * var(--u))", height: "calc(" + (k.h - .06) + " * var(--u))" }
-    }, /^\d+$/.test(k.label) ? el("small", { className: "num" }, k.label) : "", el("b", { className: size }, lb.k), lb.h ? el("small", {}, lb.h) : ""));
+    }, /^\d+$/.test(k.label) ? el("small", { className: "num" }, k.label) : "", el("b", { className: size }, lb.k.replace(/\+(?=.)/g, "+\u200b")), lb.h ? el("small", {}, lb.h) : ""));
   });
   if (focus) b.querySelectorAll(".key")[sel].focus();
 }
@@ -972,6 +975,53 @@ function assign(kc) { layers[cur][sel] = kc; setDirty(true); draw(); }
 // a new tap key keeps what the key does when held
 function pick(kc) { const h = holdOf(layers[cur][sel]); assign(h && canHold(kc) ? withHold(kc, h) : kc); }
 const withHold = (tap, h) => !h ? tap : /^\d+$/.test(h) ? "LT(" + h + "," + tap + ")" : h + "_T(" + tap + ")";
+
+// ---- setting the selected key from a press on another keyboard
+
+const CODE = { Backquote:"GRV", Minus:"MINS", Equal:"EQL", BracketLeft:"LBRC", BracketRight:"RBRC", Backslash:"BSLS", Semicolon:"SCLN", Quote:"QUOT", Comma:"COMM",
+  Period:"DOT", Slash:"SLSH", Escape:"ESC", Tab:"TAB", Space:"SPC", Enter:"ENT", Backspace:"BSPC", Delete:"DEL", Insert:"INS", CapsLock:"CAPS", PrintScreen:"PSCR",
+  ScrollLock:"SCRL", Pause:"PAUS", ContextMenu:"APP", ArrowUp:"UP", ArrowDown:"DOWN", ArrowLeft:"LEFT", ArrowRight:"RGHT", Home:"HOME", End:"END", PageUp:"PGUP", PageDown:"PGDN",
+  ControlLeft:"LCTL", ShiftLeft:"LSFT", AltLeft:"LALT", MetaLeft:"LGUI", ControlRight:"RCTL", ShiftRight:"RSFT", AltRight:"RALT", MetaRight:"RGUI",
+  NumpadDecimal:"PDOT", NumpadEnter:"PENT", NumpadAdd:"PPLS", NumpadSubtract:"PMNS", NumpadMultiply:"PAST", NumpadDivide:"PSLS", NumLock:"NUM",
+  AudioVolumeMute:"MUTE", AudioVolumeDown:"VOLD", AudioVolumeUp:"VOLU", MediaPlayPause:"MPLY", MediaTrackNext:"MNXT", MediaTrackPrevious:"MPRV", MediaStop:"MSTP" };
+function codeOf(e) {  // by position on the keyboard, as the keypad's keycodes are
+  const m = e.code.match(/^(?:Key([A-Z])|Digit(\d)|(F\d+)|Numpad(\d))$/);
+  return m ? "KC_" + (m[1] || m[2] || m[3] || "P" + m[4]) : CODE[e.code] ? "KC_" + CODE[e.code] : null;
+}
+const isMod = kc => /^KC_[LR](CTL|SFT|ALT|GUI)$/.test(kc);
+let listening = false, loneMod = null, lastKeypad = -1e9;  // lastKeypad: when a key of the keypad was last down
+const canListen = () => listening && S && !$("add").open && !document.activeElement.matches("input:not([type=checkbox]), textarea, select") &&
+  !$("steps") && !$("cmd");
+
+function setFromKeyboard(kc, mods) {
+  const key = sel, where = map, layer = cur, at = performance.now();
+  // The keypad types here too, and its report can arrive a little after the key itself: wait, then see whose key it was.
+  setTimeout(() => {
+    if (held.size || lastKeypad > at - 60 || key !== sel || where !== map || layer !== cur) return;
+    if (map === null) mods.length ? assign(mods.reduceRight((k, m) => m + "(" + k + ")", kc)) : pick(kc);
+    else { editKind = null; setAction({ keys: [...mods.map(m => A.names["KC_" + m]), A.names[kc]].join("+") }); }
+    say(keyName(sel) + " is set to " + (map === null ? label(layers[cur][sel]).say : actionLabel(actionOf(sel)[0]).say) + ".");
+  }, 80);
+}
+document.addEventListener("keydown", e => {
+  if (!canListen()) return;
+  const kc = codeOf(e);
+  e.preventDefault(); e.stopPropagation();
+  if (!kc || e.repeat) return;
+  if (isMod(kc)) { loneMod = kc; return; }  // set when it comes up, unless another key joins it
+  loneMod = null;
+  setFromKeyboard(kc, [["ctrlKey", "LCTL"], ["shiftKey", "LSFT"], ["altKey", "LALT"], ["metaKey", "LGUI"]].filter(([p]) => e[p]).map(([, m]) => m));
+}, true);
+document.addEventListener("keyup", e => {
+  if (!canListen()) return;
+  e.preventDefault(); e.stopPropagation();
+  if (loneMod && codeOf(e) === loneMod) setFromKeyboard(loneMod, []);
+  loneMod = null;
+}, true);
+function listenBox() {
+  const box = el("input", { type: "checkbox", checked: listening, onchange: () => { listening = box.checked; box.blur(); drawSide(); } });
+  return el("label", { id: "listen" }, box, listening ? "Press a key on another keyboard, or click one below" : "Set it by pressing a key on another keyboard");
+}
 
 const KB = [  // main block and cursor keys: keycode, width; a number is a gap
   ["KC_ESC", 1, "KC_F1", "KC_F2", "KC_F3", "KC_F4", .5, "KC_F5", "KC_F6", "KC_F7", "KC_F8", .5, "KC_F9", "KC_F10", "KC_F11", "KC_F12", .25, "KC_PSCR", "KC_SCRL", "KC_PAUS"],
@@ -1016,7 +1066,7 @@ function drawSide() {
   };
   if (map !== null) { drawAppSide(side); return restore(); }
   side.replaceChildren(
-    el("p", { id: "what" }, keyName(sel) + ": " + label(kc).say),
+    el("p", { id: "what" }, keyName(sel) + ": " + label(kc).say), listenBox(),
     el("h2", {}, "Tap"), caps("kbd", KB, true),
     el("h2", {}, "Hold"),
     el("div", { className: "chips" }, holdBtn("", "Same as tap"), ...["LCTL", "LSFT", "LALT", "LGUI"].map(m => holdBtn(m, MODS[m])),
@@ -1089,6 +1139,7 @@ function live(e) {
   const { problem, reply } = JSON.parse(e.data), was = liveLayer;
   liveProblem = problem;
   held = new Set(reply ? S.layout.map((_, i) => i).filter(i => { const [r, c] = S.layout[i].matrix; return reply[1 + r] >> c & 1; }) : []);
+  if (held.size) lastKeypad = performance.now();
   liveLayer = reply ? 31 - Math.clz32(reply[0] | 1) : null;
   if (liveLayer === was || map !== null && $("side").contains(document.activeElement)) $("board").querySelectorAll(".key").forEach((k, i) => k.classList.toggle("down", held.has(i)));
   else {

@@ -129,7 +129,8 @@ D-pad on the fifth column). Razer's LED ids match OpenRazer's: backlight
 (run from the top of this repository) opens a page in the browser that shows the keypad. **Read from keypad** loads
 the keymap that is on it. Click a key, pick its
 keycode (letters, symbols, modifiers, F-keys, media, backlight, layer keys,
-tap/hold keys, or any QMK keycode typed in), then **Flash to keypad**. It saves
+tap/hold keys, or any QMK keycode typed in), or tick the box above the picker
+and press the key or combination on another keyboard, then **Flash to keypad**. It saves
 `keyboards/razer/orbweaver/stock/keymaps/mine/keymap.json` (the keymap.json
 format QMK Configurator uses; `--keymap NAME` picks another folder), builds
 it, waits for the keypad's bootloader and writes it over USB; the page says
