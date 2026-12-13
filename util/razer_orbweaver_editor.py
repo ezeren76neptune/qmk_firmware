@@ -44,7 +44,7 @@ FLASHER = REPO / "util" / "razer_orbweaver_usb_flash.py"
 READER = REPO / "util" / "razer_orbweaver_read_keymap.py"
 IMAGE = "ghcr.io/qmk/qmk_cli"
 VOLUME = "qmk_orbweaver"  # Windows: building in a Docker volume is far faster than a bind mount
-MAX_LAYERS = 6  # what fits in the 16 KiB; LAYER_STATE_8BIT allows 8
+MAX_LAYERS = 7  # the most the keypad's three LEDs can show
 KEYCODE_RE = re.compile(r"^[A-Za-z0-9_(), |]{1,64}$")
 
 T = "KC_TRNS"
@@ -1099,6 +1099,7 @@ function busy(on) {
 function showLog(on) { $("log").hidden = !on; $("logBtn").textContent = on ? "Hide log" : "Show log"; $("logBtn").setAttribute("aria-expanded", on); }
 function setPress(keys) { if (String(keys) !== String(press)) { press = keys; drawBoard(); } }
 
+let asked = 0, missing = false;  // when the keypad was told to start its bootloader; whether it was not there at first
 let route = null;  // another way into the bootloader, if the keymap shown is what the keypad has
 function poll(kind) {
   api("/api/job?since=" + logNext).then(j => {
@@ -1106,10 +1107,14 @@ function poll(kind) {
     if (j.lines.length) { log.textContent += j.lines.join("\n") + "\n"; log.scrollTop = log.scrollHeight; }
     logNext = j.next;
     if (j.lines.some(l => l.startsWith("Razer bootloader found"))) found = true;
+    if (!asked && j.lines.some(l => l.startsWith("asked the keypad"))) asked = performance.now();
+    if (j.lines.some(l => l.startsWith("waiting up to"))) missing = true;
     if (j.state === "running") {
       if (j.step !== "waiting for the bootloader") return say("Building the firmware. This takes about half a minute.");
-      setPress(found ? [] : [0]);
+      const waiting = !found && (!missing || asked && performance.now() - asked < 8000);  // it takes about a second
+      setPress(found || waiting ? [] : [0]);
       if (found) say(kind === "read" ? "Reading. Leave the keypad plugged in." : "Flashing. Leave the keypad plugged in.");
+      else if (waiting) say(asked ? "Putting the keypad in flashing mode." : "Looking for the keypad.");
       else say("Unplug the keypad, hold key 01 (top left) and plug it back in." + (route ? " Or, " + route + "." : ""));
       return;
     }
@@ -1125,7 +1130,7 @@ function poll(kind) {
 }
 
 function start(kind) {
-  $("more").open = false; $("log").textContent = ""; logNext = 0; found = false; busy(true);
+  $("more").open = false; $("log").textContent = ""; logNext = 0; found = missing = false; asked = 0; busy(true);
   const r = bootRoute(); route = r && "if this keymap is already on it, " + r;
   say(kind === "read" ? "Looking for the keypad." : "Saving and building.");
   (kind === "read" ? api("/api/read", {}) : api("/api/build", { layers, flash: kind === "flash" }))

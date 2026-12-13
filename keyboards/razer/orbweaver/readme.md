@@ -90,7 +90,7 @@ Flash layout (24 KiB):
 | Range | Contents |
 |---|---|
 | `0x0000-0x0FFF` | Razer's bootloader (USB `1532:110D`), from the stock flash, with the factory serial number. Patched so that key 01 held while plugging in enters it |
-| `0x1000-0x4FFF` | QMK, linked at 0x1000. The bootloader can only erase and write this range, so QMK must fit in 16 KiB (the default keymap: 15.9 KiB; each extra layer takes 60 bytes, so up to 6 layers fit) |
+| `0x1000-0x4FFF` | QMK, linked at 0x1000. The bootloader can only erase and write this range, so QMK must fit in 16 KiB (the default keymap: 15.3 KiB; each extra layer takes 60 bytes, so all 7 layers the keymap LEDs can show fit) |
 | `0x5000-0x5FFF` | Razer's settings (unused by QMK) and, at `0x5FFC`, the bootloader's marker: `0x12345678` = update in progress (stay in the bootloader), `0x12305670` = done |
 
 The controller board, as photographed:
@@ -133,8 +133,9 @@ tap/hold keys, or any QMK keycode typed in), or tick the box above the picker
 and press the key or combination on another keyboard, then **Flash to keypad**. It saves
 `keyboards/razer/orbweaver/stock/keymaps/mine/keymap.json` (the keymap.json
 format QMK Configurator uses; `--keymap NAME` picks another folder), builds
-it, waits for the keypad's bootloader and writes it over USB; the page says
-which keys reach the bootloader in the current keymap. The page only answers
+it, puts the keypad in its bootloader and writes it over USB; where the
+computer cannot do that (Windows, or older firmware on the keypad) the page
+says which keys to press. The page only answers
 on 127.0.0.1 and every change needs a per-launch token, so other websites
 cannot start a build or a flash.
 
@@ -177,8 +178,9 @@ on. The firmware answers vendor request `0x01` on endpoint 0 (`stock.c`) with 6
 bytes: the active layers as a bit mask, then the held keys of each matrix row.
 Raw HID, the usual way, needs more RAM than this chip has left. The udev rule
 gives you access to that request, so any program you run could see this
-keypad's keys too; leave out its second rule if you do not want that, which
-turns off the live view and the application maps.
+keypad's keys too, or start its bootloader and flash it; leave out its second
+rule if you do not want that, which turns off the live view, the application
+maps and starting the bootloader from the computer.
 Firmware built before this was added needs one flash first. Not on Windows:
 its keyboard driver does not pass vendor requests on.
 
@@ -220,11 +222,15 @@ the keymap out of a built firmware file instead.
 
 Wear: NXP rates this flash for at least 10,000 erase cycles (typically
 100,000; LPC11U1x data sheet, Table 10). An update erases each sector once
-and typing never writes to flash, so that is 10,000 updates.
+and typing never writes to flash, so that is 10,000 updates. Starting the
+bootloader from QMK erases one sector too, so reading the keymap counts as well.
 
 #### Updating over USB (after the one-time setup below)
 
-1. Put the keypad in its bootloader: FN + key 05 (`QK_BOOT`) in QMK, or hold
+1. On Linux, skip this step: the tools start the bootloader themselves, with
+   vendor request `0x03` (`stock.c`). Otherwise, or when the firmware on the
+   keypad is older than that request, put the keypad in its bootloader: FN +
+   key 05 (`QK_BOOT`) in QMK, or hold
    key 01 (top left) while plugging it in. It shows up as "Razer Bootloader".
    Windows binds it to WinUSB through Razer's `rzrbtldr.inf`, which Synapse
    installs; without Synapse, give `1532:110D` the WinUSB driver (Zadig).

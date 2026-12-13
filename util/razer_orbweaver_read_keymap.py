@@ -18,6 +18,7 @@ usage: razer_orbweaver_read_keymap.py [-o keymap.json] [--wait SECONDS]
 import argparse
 import json
 import re
+import signal
 import struct
 import sys
 from pathlib import Path
@@ -149,6 +150,9 @@ def main(argv=None):
     def log(msg):
         print(msg, flush=True)
 
+    # Cancelled from the editor: still leave the bootloader below. It was asked for
+    # with a marker in flash, so the keypad would come back to it even after unplugging.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         if args.bin:
             layers = read_layers(FileFlash(Path(args.bin).read_bytes()), log)

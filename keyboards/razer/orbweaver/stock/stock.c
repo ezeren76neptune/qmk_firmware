@@ -41,6 +41,15 @@ static void breathing_task(void) {
 }
 #endif
 
+/* QMK's default is wait_us(30), which on this chip sleeps for at least one tick
+ * of the system timer: a whole millisecond per row (chconf.h). Wait 30 us with
+ * a loop of 5 cycles instead. */
+void matrix_output_unselect_delay(uint8_t line, bool key_pressed) {
+    for (uint32_t i = CPU_CLOCK / 1000000 * 30 / 5; i; i--) {
+        __asm__ volatile("nop");
+    }
+}
+
 /*
  * Live state and host keys, for the keymap editor and the application maps
  * (util/linux). Vendor request 0x01 (device to host) returns the active layers
@@ -48,27 +57,38 @@ static void breathing_task(void) {
  * 0x02 returns the same and takes a mask in wValue and wIndex, one bit per
  * key (row * MATRIX_COLS + col): those keys are left to the host and do
  * nothing here. The mask lapses when the host has not asked for a while, so
- * the keypad's own keymap is back as soon as the software is gone.
+ * the keypad's own keymap is back as soon as the software is gone. Request
+ * 0x03 starts the bootloader, as QK_BOOT does; it has to carry the bootloader's
+ * USB ids, so that nothing sets it off by accident.
  *
  * This costs no endpoint, which raw HID would, and this chip does not have the
  * RAM for that.
  */
 #define ORBWEAVER_REQ_LIVE_STATE 0x01
 #define ORBWEAVER_REQ_HOST_KEYS 0x02
+#define ORBWEAVER_REQ_BOOTLOADER 0x03
 #define ORBWEAVER_HOST_CHECK_MS 250 /* the mask lapses after one to two of these */
 
 static volatile uint32_t host_keys;
 static volatile bool     host_asked;
+static volatile bool     host_wants_bootloader;
 
 bool usb_vendor_request_kb(USBDriver *usbp) {
     static uint8_t live[1 + MATRIX_ROWS];
-    if (usbp->setup[0] != (USB_RTYPE_DIR_DEV2HOST | USB_RTYPE_TYPE_VENDOR | USB_RTYPE_RECIPIENT_DEVICE) || usbp->setup[1] > ORBWEAVER_REQ_HOST_KEYS) {
+    if (usbp->setup[0] != (USB_RTYPE_DIR_DEV2HOST | USB_RTYPE_TYPE_VENDOR | USB_RTYPE_RECIPIENT_DEVICE) || usbp->setup[1] > ORBWEAVER_REQ_BOOTLOADER) {
         return false;
     }
+    const uint16_t *arg   = (const uint16_t *)&usbp->setup[2];
+    uint32_t        value = arg[0] | (uint32_t)arg[1] << 16;
     if (usbp->setup[1] == ORBWEAVER_REQ_HOST_KEYS) {
-        const uint16_t *mask = (const uint16_t *)&usbp->setup[2];
-        host_keys            = mask[0] | (uint32_t)mask[1] << 16;
-        host_asked           = true;
+        host_keys  = value;
+        host_asked = true;
+    }
+    if (usbp->setup[1] == ORBWEAVER_REQ_BOOTLOADER) {
+        if (value != 0x110D1532) {
+            return false;
+        }
+        host_wants_bootloader = true; /* not from here: it needs the interrupt stack as a buffer */
     }
     live[0] = layer_state | default_layer_state;
     for (uint8_t i = 0; i < MATRIX_ROWS; i++) {
@@ -102,6 +122,9 @@ void housekeeping_task_kb(void) {
     breathing_task();
 #endif
     host_keys_task();
+    if (host_wants_bootloader) {
+        reset_keyboard();
+    }
     housekeeping_task_user();
 }
 

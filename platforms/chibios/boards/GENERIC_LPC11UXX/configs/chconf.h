@@ -8,6 +8,8 @@
  * returns and the SysTick exception lands in _unhandled_exception: no USB,
  * no LEDs. Use a 10 kHz periodic tick instead (SysTick reload 4799 at 48 MHz). */
 #define CH_CFG_ST_TIMEDELTA 0
-#define CH_CFG_ST_FREQUENCY 10000
+#ifndef CH_CFG_ST_FREQUENCY
+#    define CH_CFG_ST_FREQUENCY 10000
+#endif
 
 #include_next <chconf.h>

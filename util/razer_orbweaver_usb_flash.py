@@ -4,8 +4,10 @@
 Needs the one-time setup from util/razer_orbweaver_image.py (Razer bootloader
 at 0x0000, QMK at 0x1000). Then, to update:
 
-  1. put the keypad in its bootloader: FN + key 05 (QK_BOOT) in QMK, or hold
-     key 01 while plugging it in. It shows up as "Razer Bootloader" 1532:110D.
+  1. put the keypad in its bootloader. On Linux this tool does that itself if
+     the QMK on the keypad is recent enough (vendor request 0x03, stock.c);
+     otherwise FN + key 05 (QK_BOOT) in QMK, or hold key 01 while plugging it
+     in. It shows up as "Razer Bootloader" 1532:110D.
   2. python util/razer_orbweaver_usb_flash.py razer_orbweaver_stock_default.bin
 
 The bootloader protocol (read out of the bootloader code, Synapse never used
@@ -215,7 +217,26 @@ def bootloader_present():
     return bool(PyUsbDevice.find())
 
 
-def open_bootloader(wait_s):
+def ask_for_bootloader():
+    """Tell a keypad that is running QMK to start its bootloader. True if one was asked."""
+    if sys.platform == "win32":  # the keyboard driver does not pass vendor requests on
+        return False
+    import usb.core
+    dev = usb.core.find(idVendor=0xFEED, idProduct=0x0113)
+    if dev is None:
+        return False
+    try:
+        dev.ctrl_transfer(IN, 0x03, VID, PID, 6, timeout=500)
+    except usb.core.USBError as e:
+        if e.errno in (13, 32):  # no permission, or firmware from before this request
+            return False
+        # else it was already restarting when it should have answered
+    return True
+
+
+def open_bootloader(wait_s, ask=True):
+    if ask and not bootloader_present() and ask_for_bootloader():
+        print("asked the keypad to start its bootloader", flush=True)
     deadline = time.time() + wait_s
     told = False
     while True:
@@ -313,7 +334,7 @@ def main(argv=None):
 
     if args.exit:
         try:
-            dev = open_bootloader(args.wait)
+            dev = open_bootloader(args.wait, ask=False)
         except FlashError as e:
             print(f"error: {e}")
             return 1
