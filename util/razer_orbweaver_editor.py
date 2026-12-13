@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Keymap editor for the Razer Orbweaver running QMK on its stock controller.
 
-Opens a page in your browser that shows the keypad, lets you set every key on
-every layer, and builds and flashes the result over USB with one click. The
+Opens a page in your browser that shows the keypad, reads the keymap that is on
+it, lets you set every key on every layer, and builds and flashes the result
+over USB with one click (util/linux has the same thing as a desktop app). The
 keymap is a normal QMK keymap.json (the format QMK Configurator exports) at
 keyboards/razer/orbweaver/stock/keymaps/<name>/keymap.json.
 
@@ -12,7 +13,8 @@ nothing else. Building needs one of:
   * Docker (uses the ghcr.io/qmk/qmk_cli image)
 Flashing goes through util/razer_orbweaver_usb_flash.py: on Windows it uses
 Razer's WinUSB driver (installed with Synapse), on Linux pyusb plus
-util/udev/50-razer-orbweaver.rules.
+util/udev/50-razer-orbweaver.rules. Reading goes through
+util/razer_orbweaver_read_keymap.py and needs the same.
 
 usage: python util/razer_orbweaver_editor.py [--keymap mine] [--port 8765]
                                              [--builder auto|qmk|docker] [--no-browser]
@@ -27,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import webbrowser
@@ -37,6 +40,7 @@ REPO = Path(__file__).resolve().parents[1]
 KEYBOARD = "razer/orbweaver/stock"
 KB_DIR = REPO / "keyboards" / "razer" / "orbweaver" / "stock"
 FLASHER = REPO / "util" / "razer_orbweaver_usb_flash.py"
+READER = REPO / "util" / "razer_orbweaver_read_keymap.py"
 IMAGE = "ghcr.io/qmk/qmk_cli"
 VOLUME = "qmk_orbweaver"  # Windows: building in a Docker volume is far faster than a bind mount
 MAX_LAYERS = 8  # LAYER_STATE_8BIT
@@ -145,6 +149,7 @@ class Job:
         self.proc = None
         self.cancelled = False
         self.last_progress = False
+        self.layers = None  # what a read job found on the keypad
 
     def log(self, line, progress=False):
         """progress=True: the line ended in a bare CR, so (as on a terminal)
@@ -158,7 +163,8 @@ class Job:
 
     def snapshot(self, since):
         with self.lock:
-            return {"state": self.state, "step": self.step, "lines": self.lines[since:], "next": len(self.lines)}
+            return {"state": self.state, "step": self.step, "lines": self.lines[since:], "next": len(self.lines),
+                    "layers": self.layers}
 
 
 def run_streamed(job, cmd, **kw):
@@ -319,21 +325,58 @@ def run_job(job, keymap, builder_pref, flash):
         job.state = "failed"
 
 
+def run_read_job(job, nkeys):
+    try:
+        job.step = "waiting for the bootloader"
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "keymap.json"
+            rc = run_streamed(job, [sys.executable, "-u", str(READER), "-o", str(out), "--wait", "300"])
+            if rc == 0 and not job.cancelled:
+                job.layers = validate_layers(json.loads(out.read_text(encoding="utf-8"))["layers"], nkeys)
+        job.step = "read" if job.layers else "read failed"
+        job.state = "done" if job.layers else "failed"
+    except Exception as e:  # as in run_job
+        job.log(f"error: {e!r}")
+        job.state = "failed"
+
+
+def keypad_status():
+    """'qmk' | 'bootloader' | 'none', or None where there is no sysfs to ask."""
+    usb = Path("/sys/bus/usb/devices")
+    if not usb.is_dir():
+        return None
+    ids = set()
+    for d in usb.iterdir():
+        try:
+            ids.add((d / "idVendor").read_text().strip() + ":" + (d / "idProduct").read_text().strip())
+        except OSError:
+            pass  # an interface or hub port, or unplugged just now
+    return "bootloader" if "1532:110d" in ids else "qmk" if "feed:0113" in ids else "none"
+
+
 # --------------------------------------------------------------------------- web server
 
 class Editor:
-    def __init__(self, keymap, builder_pref, port):
+    def __init__(self, keymap, builder_pref):
         self.keymap = keymap
         self.builder_pref = builder_pref
-        self.port = port
         self.token = secrets.token_urlsafe(24)
         self.layout = load_layout()
         self.job = Job()
 
+    def start(self, target, *args):
+        self.job = Job()
+        self.job.state = "running"
+        threading.Thread(target=target, args=(self.job, *args), daemon=True).start()
+
+    def cancel(self):
+        self.job.cancelled = True
+        proc = self.job.proc
+        if proc and proc.poll() is None:
+            proc.terminate()
+
 
 def make_handler(ed):
-    allowed_hosts = {f"127.0.0.1:{ed.port}", f"localhost:{ed.port}"}
-
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
@@ -349,7 +392,8 @@ def make_handler(ed):
 
         def _host_ok(self):
             # DNS rebinding guard: only answer requests addressed to this machine
-            return self.headers.get("Host", "") in allowed_hosts
+            port = self.server.server_port
+            return self.headers.get("Host", "") in (f"127.0.0.1:{port}", f"localhost:{port}")
 
         def do_GET(self):
             if not self._host_ok():
@@ -365,6 +409,8 @@ def make_handler(ed):
                     km = {"layers": [list(l) for l in DEFAULT_LAYERS], "exists": False, "error": str(e)}
                 return self._send(200, {"layout": ed.layout, "keymap": ed.keymap, "km": km,
                                         "defaults": DEFAULT_LAYERS, "maxLayers": MAX_LAYERS, "platform": sys.platform})
+            if path == "/api/keypad":
+                return self._send(200, {"keypad": keypad_status()})
             if path == "/api/job":
                 since = 0
                 if "since=" in self.path:
@@ -394,21 +440,25 @@ def make_handler(ed):
                     return self._send(200, {"saved": str(p)})
                 if ed.job.state == "running":
                     return self._send(409, {"error": "a build is already running"})
-                ed.job = Job()
-                ed.job.state = "running"
-                ed.job.log(f"saved {p}")
-                threading.Thread(target=run_job, args=(ed.job, ed.keymap, ed.builder_pref, bool(body.get("flash", True))),
-                                 daemon=True).start()
+                ed.start(run_job, ed.keymap, ed.builder_pref, bool(body.get("flash", True)))
+                return self._send(200, {"started": True})
+            if path == "/api/read":
+                if ed.job.state == "running":
+                    return self._send(409, {"error": "a build is already running"})
+                ed.start(run_read_job, len(ed.layout))
                 return self._send(200, {"started": True})
             if path == "/api/cancel":
-                ed.job.cancelled = True
-                proc = ed.job.proc
-                if proc and proc.poll() is None:
-                    proc.terminate()
+                ed.cancel()
                 return self._send(200, {"cancelled": True})
             return self._send(404, {"error": "not found"})
 
     return Handler
+
+
+class Server(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR lets a second server bind a port that is in
+    # use; fail instead, so a second copy cannot share the port.
+    allow_reuse_address = sys.platform != "win32"
 
 
 def main(argv=None):
@@ -426,12 +476,7 @@ def main(argv=None):
     if not re.match(r"^[a-z0-9_]+$", args.keymap):
         ap.error("keymap names are lower case letters, digits and _")
 
-    class Server(ThreadingHTTPServer):
-        # On Windows SO_REUSEADDR lets a second server bind a port that is in
-        # use; fail instead, so a second copy cannot share the port.
-        allow_reuse_address = sys.platform != "win32"
-
-    ed = Editor(args.keymap, args.builder, args.port)
+    ed = Editor(args.keymap, args.builder)
     try:
         server = Server(("127.0.0.1", args.port), make_handler(ed))
     except OSError as e:
@@ -453,76 +498,138 @@ def main(argv=None):
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
-<title>Orbweaver keymap</title>
+<title>Orbweaver Keymap</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-:root { --bg:#f6f6f4; --fg:#1d1d1b; --muted:#6b6b66; --key:#ffffff; --line:#d4d4cf; --sel:#2f6fde; --trns:#a7a7a0; --accent:#2f6fde; --warn:#b4541a; }
-@media (prefers-color-scheme: dark) { :root { --bg:#1b1b1a; --fg:#ececea; --muted:#9d9d97; --key:#2a2a28; --line:#3d3d3a; --sel:#6b9bff; --trns:#6f6f6a; --accent:#6b9bff; --warn:#e8935a; } }
-* { box-sizing: border-box; }
-body { margin:0; font:14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--fg); }
-header { display:flex; gap:12px; align-items:center; flex-wrap:wrap; padding:12px 20px; border-bottom:1px solid var(--line); }
-header h1 { font-size:16px; margin:0 12px 0 0; font-weight:600; }
-button { font:inherit; padding:6px 12px; border:1px solid var(--line); border-radius:6px; background:var(--key); color:var(--fg); cursor:pointer; }
-button:hover { border-color:var(--accent); }
-button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
-button:disabled { opacity:.5; cursor:default; }
-.tabs { display:flex; gap:4px; flex-wrap:wrap; }
-.tabs button.on { border-color:var(--accent); box-shadow:inset 0 -2px 0 var(--accent); }
-main { display:grid; grid-template-columns: minmax(520px, auto) 1fr; gap:20px; padding:20px; }
-@media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
-#board { position:relative; }
-.key { position:absolute; border:1px solid var(--line); border-radius:8px; background:var(--key); display:flex; flex-direction:column;
-       align-items:center; justify-content:center; text-align:center; cursor:pointer; padding:2px; overflow:hidden; user-select:none; }
-.key .n { position:absolute; top:2px; left:5px; font-size:10px; color:var(--muted); }
-.key .k { font-size:13px; font-weight:600; line-height:1.15; word-break:break-word; }
-.key .h { font-size:10px; color:var(--muted); }
-.key.trns .k { color:var(--trns); font-weight:400; }
-.key.sel { outline:3px solid var(--sel); outline-offset:1px; }
-.panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:14px 0 6px; }
-.grid { display:flex; flex-wrap:wrap; gap:4px; }
-.grid button { padding:4px 8px; min-width:38px; }
-.row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin:4px 0; }
-select, input[type=text] { font:inherit; padding:5px 8px; border:1px solid var(--line); border-radius:6px; background:var(--key); color:var(--fg); }
-#log { font:12px/1.35 ui-monospace, Consolas, monospace; background:var(--key); border:1px solid var(--line); border-radius:8px; padding:10px;
-       height:220px; overflow:auto; white-space:pre-wrap; margin:0 20px 20px; }
-#banner { margin:0 20px 12px; padding:10px 14px; border-radius:8px; border:1px solid var(--accent); display:none; font-weight:600; }
-#banner.warn { border-color:var(--warn); color:var(--warn); }
-.muted { color:var(--muted); }
-#status { margin-left:auto; color:var(--muted); }
+/* --light is the colour the keypad's three layer LEDs (blue, red, green) mix to on the layer being edited */
+:root { color-scheme: light dark; --desk:#d9dde2; --panel:#eceff2; --cap:#ffffff; --edge:#b9c0c8; --ink:#1c2126; --soft:#56606b; --go:#1c2126; --go-ink:#ffffff; --bad:#b3261e;
+  --shell:#191b1f; --shell-edge:#33373e; --key:#2a2d33; --key-top:#34383f; --key-soft:#8d95a0; --u:60px; --light:#6cabff; }
+@media (prefers-color-scheme: dark) { :root { --desk:#343a42; --panel:#282d34; --cap:#3a414a; --edge:#505964; --ink:#eef1f4; --soft:#aab3bd; --go:#eef1f4; --go-ink:#1c2126; --bad:#ff9d94; } }
+* { box-sizing:border-box; }
+html, body { height:100%; }
+body { margin:0; font:14px/1.45 system-ui, "Noto Sans", "Segoe UI", sans-serif; background:var(--desk); color:var(--ink); display:grid; grid-template-rows:auto 1fr auto; }
+button, select, input { font:inherit; color:inherit; }
+button { border:1px solid var(--edge); border-radius:5px; background:var(--cap); padding:6px 12px; cursor:pointer; }
+button:hover:not(:disabled) { border-color:var(--ink); }
+button:disabled { opacity:.45; cursor:default; }
+:focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
+h2 { font-size:14px; font-weight:600; margin:22px 0 8px; }
+.soft { color:var(--soft); }
+
+header { display:flex; flex-wrap:wrap; gap:8px 20px; align-items:center; padding:10px 18px; background:var(--panel); border-bottom:1px solid var(--edge); }
+#tabs { display:flex; flex-wrap:wrap; gap:2px; }
+#tabs button { display:flex; align-items:center; gap:8px; border-color:transparent; background:none; }
+#tabs button:hover { border-color:var(--edge); }
+#tabs button[aria-pressed=true] { background:var(--cap); border-color:var(--edge); font-weight:600; }
+.leds { display:inline-flex; gap:3px; }
+.leds i { width:7px; height:7px; border-radius:50%; border:1px solid var(--soft); }
+.leds i.on { background:var(--c); border-color:var(--c); }
+.actions { display:flex; gap:8px; margin-left:auto; align-items:center; }
+.go { background:var(--go); color:var(--go-ink); border-color:var(--go); font-weight:600; }
+#more { position:relative; }
+#more summary { list-style:none; cursor:pointer; padding:6px 12px; border:1px solid var(--edge); border-radius:5px; background:var(--cap); }
+#more summary::-webkit-details-marker { display:none; }
+#more div { position:absolute; right:0; top:calc(100% + 6px); z-index:5; display:grid; min-width:220px; padding:5px; background:var(--panel); border:1px solid var(--edge); border-radius:7px; box-shadow:0 8px 24px rgba(0,0,0,.28); }
+#more div button { text-align:left; border-color:transparent; background:none; }
+#more div button:hover:not(:disabled) { background:var(--cap); }
+
+main { display:grid; grid-template-columns:auto minmax(0,1fr); min-height:0; }
+#pad { padding:26px 30px; overflow:auto; display:grid; align-content:safe center; }
+#board { position:relative; width:calc(9.5 * var(--u)); height:calc(7.65 * var(--u)); }
+#board svg { position:absolute; inset:0; width:100%; height:100%; overflow:visible; }
+#board .shell { fill:var(--shell); stroke:var(--shell-edge); stroke-width:.03; }
+#board .well { fill:#101114; }
+.led { position:absolute; width:calc(.17 * var(--u)); height:calc(.17 * var(--u)); border-radius:50%; background:#3a3e45; }
+.led.on { background:var(--c); box-shadow:0 0 calc(.2 * var(--u)) var(--c); }
+.key { position:absolute; padding:0 3px; border:0; border-radius:calc(.11 * var(--u)); color:var(--light); display:grid; place-content:center; text-align:center; overflow:hidden;
+  background:linear-gradient(var(--key-top), var(--key)); box-shadow:0 2px 0 #0b0c0e, inset 0 1px 0 rgba(255,255,255,.09); }
+.key.dpad { border-radius:50%; }
+.key:hover { background:var(--key-top); }
+.key b { font-size:calc(.3 * var(--u)); font-weight:600; line-height:1.1; text-shadow:0 0 12px color-mix(in srgb, var(--light) 55%, transparent); }
+.key b.mid { font-size:calc(.23 * var(--u)); }
+.key b.long { font-size:calc(.185 * var(--u)); }
+.key small { font-size:calc(.17 * var(--u)); color:var(--key-soft); }
+.key .num { position:absolute; top:3px; left:6px; }
+.key .num ~ small { margin-bottom:calc(-.12 * var(--u)); }
+.key.through b { color:var(--key-soft); font-weight:400; text-shadow:none; }
+.key[aria-pressed=true] { outline:2px solid #fff; outline-offset:2px; }
+.key.press { outline:3px solid #fff; outline-offset:2px; animation:press 1.1s ease-in-out infinite alternate; }
+@keyframes press { to { outline-color:transparent; transform:translateY(2px); } }
+@media (prefers-reduced-motion: reduce) { .key.press { animation:none; } }
+#notes { max-width:calc(9 * var(--u)); margin-top:20px; }
+#notes p { margin:0 0 6px; }
+
+#side { background:var(--panel); border-left:1px solid var(--edge); padding:18px 22px 26px; overflow:hidden scroll; container-type:inline-size; }
+#what { font-size:21px; font-weight:600; line-height:1.25; margin:0; }
+#side h2:first-of-type { margin-top:16px; }
+.chips { display:flex; flex-wrap:wrap; gap:5px; }
+.chips button { padding:4px 10px; }
+#side button[aria-pressed=true] { background:var(--go); color:var(--go-ink); border-color:var(--go); }
+.kbd { --k:min(42px, 100cqw / 18.3); position:relative; width:calc(18.25 * var(--k)); height:calc(6.25 * var(--k)); }
+.kbd button, .num-pad button { position:absolute; padding:0; font-size:calc(.34 * var(--k)); line-height:1.05; overflow:hidden; }
+.kbd button.tight { font-size:calc(.27 * var(--k)); }
+.num-pad { --k:36px; position:relative; width:calc(4 * var(--k)); height:calc(5 * var(--k)); }
+.cols { display:flex; flex-wrap:wrap; gap:0 34px; }
+.cols > div { flex:1 1 250px; }
+.cols > div.fit { flex:0 0 auto; }
+table { border-spacing:4px 4px; margin-left:-4px; }
+th { font-weight:400; text-align:left; padding-right:10px; }
+td button { padding:3px 11px; }
+form { display:flex; gap:6px; }
+form input { flex:1; max-width:300px; padding:5px 9px; border:1px solid var(--edge); border-radius:5px; background:var(--cap); }
+
+footer { border-top:1px solid var(--edge); background:var(--panel); }
+#bar { display:flex; align-items:center; gap:16px; padding:9px 18px; min-height:50px; }
+#msg { flex:1; font-weight:600; }
+#msg.bad { color:var(--bad); }
+#plug { display:flex; align-items:center; gap:7px; }
+#plug::before { content:""; width:9px; height:9px; border-radius:50%; border:2px solid var(--soft); }
+#plug.in::before { background:#35b56a; border-color:#35b56a; }
+#plug:empty { display:none; }
+#log { margin:0; padding:10px 18px; height:200px; overflow:auto; white-space:pre-wrap; border-top:1px solid var(--edge); font:12px/1.4 ui-monospace, Consolas, monospace; }
+@media (max-width:1180px) { :root { --u:50px; } }
+@media (min-width:1500px) and (min-height:860px) { :root { --u:74px; } }
+@media (max-width:980px) { body { display:block; } main { display:block; } #side { border-left:0; border-top:1px solid var(--edge); } #pad { padding:20px; } footer { position:sticky; bottom:0; } }
+@media (max-width:560px) { :root { --u:calc((100vw - 40px) / 9.5); } }
 </style></head>
 <body>
 <header>
-  <h1>Orbweaver keymap <span class="muted">· __KEYMAP__</span></h1>
-  <div class="tabs" id="tabs"></div>
-  <button id="addLayer" title="Add a layer">+ layer</button>
-  <button id="delLayer" title="Remove the last layer">− layer</button>
-  <button id="save">Save</button>
-  <button id="revert">Revert</button>
-  <button id="defaults">Defaults</button>
-  <button id="export">Export</button>
-  <button id="import">Import</button>
-  <input type="file" id="file" accept=".json,application/json" hidden>
-  <button id="build">Build only</button>
-  <button id="flash" class="primary">Build &amp; flash</button>
-  <span id="status"></span>
-</header>
-<div id="banner"></div>
-<main>
-  <div>
-    <div id="board"></div>
-    <p class="muted" id="layerNote"></p>
+  <div id="tabs" role="group" aria-label="Layer"></div>
+  <div class="actions">
+    <button id="read">Read from keypad</button>
+    <button id="save">Save</button>
+    <button id="flash" class="go">Flash to keypad</button>
+    <details id="more"><summary>More</summary><div>
+      <button id="addLayer">Add a layer</button>
+      <button id="delLayer">Remove the last layer</button>
+      <button id="revert">Go back to the saved keymap</button>
+      <button id="defaults">Start over from the defaults</button>
+      <button id="import">Import a keymap.json</button>
+      <button id="export">Export a keymap.json</button>
+      <button id="build">Build without flashing</button>
+    </div></details>
+    <input type="file" id="file" accept=".json,application/json" hidden>
   </div>
-  <div class="panel" id="palette"></div>
+</header>
+<main>
+  <section id="pad" aria-label="Keypad"><div id="board"></div><div id="notes" class="soft"></div></section>
+  <section id="side" aria-label="Selected key"></section>
 </main>
-<pre id="log"></pre>
+<footer>
+  <div id="bar"><span id="plug" class="soft"></span><span id="msg" role="status"></span>
+    <button id="cancel" hidden>Cancel</button><button id="logBtn" aria-expanded="false" aria-controls="log">Show log</button></div>
+  <pre id="log" hidden></pre>
+</footer>
 <script>
-const TOKEN = "__TOKEN__";
-let S = null, layers = [], cur = 0, sel = 0, dirty = false, logNext = 0, polling = null, found = false;
-const U = 62;
+const TOKEN = "__TOKEN__", $ = id => document.getElementById(id);
+let S = null, layers = [], cur = 0, sel = 0, dirty = false, logNext = 0, polling = null, found = false, press = [];
+
+const LED = ["#6cabff", "#ff7a6e", "#5fdc93"];  // farthest, middle, closest
+const LIGHT = ["#6cabff", "#ff8a7e", "#dc9bff", "#5fdc93", "#5cdde6", "#f3d05a", "#f2f4f6", "#b4bac2"];  // what they mix to, per layer
+const ledOn = (layer, i) => layer < 7 && (layer + 1 >> i & 1) === 1;
 
 const L = {};
-"ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("").forEach(c => L["KC_" + c] = c);
-"1234567890".split("").forEach(c => L["KC_" + c] = c);
+"ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890".split("").forEach(c => L["KC_" + c] = c);
 for (let i = 1; i <= 24; i++) L["KC_F" + i] = "F" + i;
 for (let i = 0; i <= 9; i++) L["KC_P" + i] = "Num " + i;
 Object.assign(L, {
@@ -530,211 +637,276 @@ Object.assign(L, {
   KC_ESC:"Esc", KC_TAB:"Tab", KC_SPC:"Space", KC_ENT:"Enter", KC_BSPC:"Bksp", KC_DEL:"Del", KC_INS:"Ins", KC_CAPS:"Caps",
   KC_PSCR:"PrtSc", KC_SCRL:"ScrLk", KC_PAUS:"Pause", KC_APP:"Menu",
   KC_UP:"↑", KC_DOWN:"↓", KC_LEFT:"←", KC_RGHT:"→", KC_RIGHT:"→", KC_HOME:"Home", KC_END:"End", KC_PGUP:"PgUp", KC_PGDN:"PgDn",
-  KC_LCTL:"Ctrl", KC_LSFT:"Shift", KC_LALT:"Alt", KC_LGUI:"Win", KC_RCTL:"R Ctrl", KC_RSFT:"R Shift", KC_RALT:"R Alt", KC_RGUI:"R Win",
+  KC_LCTL:"Ctrl", KC_LSFT:"Shift", KC_LALT:"Alt", KC_LGUI:"Super", KC_RCTL:"R Ctrl", KC_RSFT:"R Shift", KC_RALT:"R Alt", KC_RGUI:"R Super",
   KC_PDOT:"Num .", KC_PENT:"Num Ent", KC_PPLS:"Num +", KC_PMNS:"Num −", KC_PAST:"Num *", KC_PSLS:"Num /", KC_NUM:"NumLk",
   KC_MUTE:"Mute", KC_VOLD:"Vol −", KC_VOLU:"Vol +", KC_MPLY:"Play", KC_MNXT:"Next", KC_MPRV:"Prev", KC_MSTP:"Stop",
-  KC_CALC:"Calc", KC_MAIL:"Mail", KC_WHOM:"Web", KC_MYCM:"My PC",
+  KC_CALC:"Calc", KC_MAIL:"Mail", KC_WHOM:"Web", KC_MYCM:"Files",
   BL_TOGG:"Light on/off", BL_UP:"Light +", BL_DOWN:"Light −", BL_BRTG:"Breathe", BL_ON:"Light on", BL_OFF:"Light off", BL_STEP:"Light step",
-  KC_TRNS:"▽", KC_NO:"—", QK_BOOT:"Boot", QK_RBT:"Reboot", EE_CLR:"Clear EE"
+  KC_TRNS:"See-through", KC_NO:"Nothing", QK_BOOT:"Boot", QK_RBT:"Restart", EE_CLR:"Clear settings"
 });
-const MODS = { MOD_LCTL:"Ctrl", MOD_LSFT:"Shift", MOD_LALT:"Alt", MOD_LGUI:"Win", MOD_RCTL:"R Ctrl", MOD_RSFT:"R Shift", MOD_RALT:"R Alt", MOD_RGUI:"R Win" };
-const MODFN = { LCTL:"Ctrl", LSFT:"Shift", LALT:"Alt", LGUI:"Win", RCTL:"R Ctrl", RSFT:"R Shift", RALT:"R Alt", RGUI:"R Win" };
+const MODS = { LCTL:"Ctrl", LSFT:"Shift", LALT:"Alt", LGUI:"Super", RCTL:"R Ctrl", RSFT:"R Shift", RALT:"R Alt", RGUI:"R Super" };
+const VERB = { MO:["while held", "Use layer # while held"], TO:["switch", "Switch to layer #"], TG:["toggle", "Turn layer # on or off"], TT:["hold or tap", "Hold for layer #, tap 5 times to keep it on"], DF:["default", "Make layer # the base"] };
 
+// keycode -> { k: legend, h: what holding does, say: a sentence about it }
 function label(kc) {
-  if (L[kc]) return { k: L[kc] };
+  if (L[kc]) return { k: L[kc], say: kc === "KC_TRNS" ? "See-through" : kc === "KC_NO" ? "Does nothing" : L[kc] };
   let m;
-  if ((m = kc.match(/^LT\((\d+),(.+)\)$/))) return { k: label(m[2]).k, h: "hold L" + m[1] };
-  if ((m = kc.match(/^(MO|TO|TG|TT|DF)\((\d+)\)$/))) return { k: m[1] + " " + m[2], h: { MO:"while held", TO:"switch", TG:"toggle", TT:"tap-toggle", DF:"default" }[m[1]] };
-  if ((m = kc.match(/^MT\(([A-Z_|]+),(.+)\)$/))) return { k: label(m[2]).k, h: "hold " + m[1].split("|").map(x => MODS[x] || x).join("+") };
-  if ((m = kc.match(/^(LCTL|LSFT|LALT|LGUI|RCTL|RSFT|RALT|RGUI)_T\((.+)\)$/))) return { k: label(m[2]).k, h: "hold " + MODFN[m[1]] };
-  if ((m = kc.match(/^(LCTL|LSFT|LALT|LGUI|RCTL|RSFT|RALT|RGUI)\((.+)\)$/))) return { k: MODFN[m[1]] + "+" + label(m[2]).k };
-  return { k: kc.replace(/^KC_/, "") };
+  const hold = (tap, what, say) => ({ k: label(tap).k, h: what, say: label(tap).k + ", or " + say + " when held" });
+  if ((m = kc.match(/^LT\((\d+),(.+)\)$/))) return hold(m[2], "layer " + m[1], "layer " + m[1]);
+  if ((m = kc.match(/^(MO|TO|TG|TT|DF)\((\d+)\)$/))) return { k: "Layer " + m[2], h: VERB[m[1]][0], say: VERB[m[1]][1].replace("#", m[2]) };
+  if ((m = kc.match(/^MT\(([A-Z_|]+),(.+)\)$/))) { const n = m[1].split("|").map(x => MODS[x.replace("MOD_", "")] || x).join("+"); return hold(m[2], n, n); }
+  if ((m = kc.match(/^([LR](?:CTL|SFT|ALT|GUI))_T\((.+)\)$/))) return hold(m[2], MODS[m[1]], MODS[m[1]]);
+  if ((m = kc.match(/^([LR](?:CTL|SFT|ALT|GUI))\((.+)\)$/))) { const k = MODS[m[1]] + "+" + label(m[2]).k; return { k, say: k }; }
+  return { k: kc.replace(/^KC_/, ""), say: kc };
 }
+const tapOf = kc => { const m = kc.match(/^(?:LT\(\d+,|MT\([A-Z_|]+,|[LR](?:CTL|SFT|ALT|GUI)_T\()(.+)\)$/); return m ? m[1] : kc; };
+const holdOf = kc => { const m = kc.match(/^LT\((\d+),|^([LR](?:CTL|SFT|ALT|GUI))_T\(/); return m ? m[1] || m[2] : ""; };
+const canHold = tap => /^KC_/.test(tap) && L[tap] && tap !== "KC_TRNS" && tap !== "KC_NO";
+const keyName = i => { const n = S.layout[i].label; return /^\d+$/.test(n) ? "Key " + n : n || "Key " + i; };
 
 function api(path, body) {
   const opt = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Token": TOKEN }, body: JSON.stringify(body) };
   return fetch(path, opt).then(async r => { const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; });
 }
-
-function setDirty(d) { dirty = d; document.getElementById("status").textContent = d ? "unsaved changes" : ""; }
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag), { data, style, ...rest } = props || {};
+  Object.assign(e, rest); Object.assign(e.style, style || {});
+  for (const k in data || {}) e.setAttribute(k, data[k]);
+  e.append(...kids.filter(k => k !== null)); return e;
+}
+function say(text, bad) { $("msg").textContent = text || ""; $("msg").className = bad ? "bad" : ""; }
+function setDirty(d) { dirty = d; $("save").textContent = d ? "Save changes" : "Saved"; $("save").disabled = !d; $("revert").disabled = !d; }
 
 function drawTabs() {
-  const t = document.getElementById("tabs"); t.innerHTML = "";
-  layers.forEach((_, i) => {
-    const b = document.createElement("button"); b.textContent = "Layer " + i; if (i === cur) b.className = "on";
-    b.onclick = () => { cur = i; drawAll(); }; t.appendChild(b);
-  });
-  document.getElementById("addLayer").disabled = layers.length >= S.maxLayers;
-  document.getElementById("delLayer").disabled = layers.length <= 1;
-  const v = cur + 1, leds = [v & 1 ? "farthest" : null, v & 2 ? "middle" : null, v & 4 ? "closest" : null].filter(Boolean);
-  document.getElementById("layerNote").textContent = "Layer " + cur + (cur === 0 ? " is the base layer. " : ". ") +
-    (cur < 7 ? "Keymap LEDs while it is the top layer: " + leds.join(" + ") + "." : "") + "  ▽ = transparent (uses the key from the layer below).";
+  $("tabs").replaceChildren(...layers.map((_, i) => {
+    const leds = el("span", { className: "leds" });
+    LED.forEach((c, n) => { const d = el("i", { className: ledOn(i, n) ? "on" : "" }); d.style.setProperty("--c", c); leds.append(d); });
+    return el("button", { onclick: () => { cur = i; draw(); }, data: { "aria-pressed": i === cur } }, leds, "Layer " + i);
+  }));
+  $("addLayer").disabled = layers.length >= S.maxLayers;
+  $("delLayer").disabled = layers.length <= 1;
 }
+
+// x, y in key units around the layout from keyboard.json
+const SHELL = '<svg viewBox="-.35 -.35 9.5 7.65" aria-hidden="true">' +
+  '<path class="shell" d="M5.0 2.35 H8.1 Q9.1 2.7 9.1 4.2 V5.2 Q9.05 6.6 7.6 7.05 L5.9 7.28 Q5.2 7.3 5.1 6.6 Z"/>' +
+  '<path class="shell" d="M.1 -.33 H4.85 Q5.3 -.3 5.34 .15 L5.5 2.6 Q5.5 4.1 5.25 4.3 Q4.9 4.6 2.5 4.6 Q.1 4.6 -.2 4.3 Q-.38 4.1 -.3 2 L-.28 .1 Q-.25 -.3 .1 -.33Z"/>' +
+  '<rect class="well" x="-.1" y="-.1" width="5.14" height="4.14" rx=".14"/><circle class="well" cx="7.22" cy="4.72" r="1.56"/></svg>';
 
 function drawBoard() {
-  const b = document.getElementById("board"); b.innerHTML = "";
-  let W = 0, H = 0;
+  const b = $("board"), at = v => "calc(" + (v + .35) + " * var(--u))", focus = b.contains(document.activeElement);
+  b.innerHTML = SHELL;
+  b.style.setProperty("--light", LIGHT[cur]);
+  LED.forEach((c, i) => {
+    const d = el("span", { className: "led" + (ledOn(cur, i) ? " on" : ""), style: { left: at(8.78), top: at(4.15 + i * .42) } });
+    d.style.setProperty("--c", c); b.append(d);
+  });
   S.layout.forEach((k, i) => {
-    const d = document.createElement("div"), kc = layers[cur][i], lb = label(kc);
-    d.className = "key" + (i === sel ? " sel" : "") + (kc === "KC_TRNS" ? " trns" : "");
-    Object.assign(d.style, { left: k.x * U + "px", top: k.y * U + "px", width: k.w * U - 4 + "px", height: k.h * U - 4 + "px" });
-    d.title = (k.label || "") + ": " + kc;
-    d.innerHTML = '<span class="n"></span><span class="k"></span><span class="h"></span>';
-    d.querySelector(".n").textContent = /^\d+$/.test(k.label) ? k.label : "";
-    d.querySelector(".k").textContent = lb.k;
-    d.querySelector(".h").textContent = lb.h || "";
-    d.onclick = () => { sel = i; drawAll(); };
-    b.appendChild(d);
-    W = Math.max(W, (k.x + k.w) * U); H = Math.max(H, (k.y + k.h) * U);
+    const own = layers[cur][i], through = own === "KC_TRNS";
+    // a see-through key shows what it falls through to; on the base layer that is nothing
+    const lb = through ? (cur && !/^KC_(TRNS|NO)$/.test(layers[0][i]) ? label(layers[0][i]) : { k: "" }) : own === "KC_NO" ? { k: "" } : label(own);
+    const size = lb.k.length > 6 ? "long" : lb.k.length > 2 ? "mid" : "";
+    b.append(el("button", {
+      className: "key" + (through ? " through" : "") + (/^D-pad/.test(k.label) ? " dpad" : "") + (press.includes(i) ? " press" : ""),
+      title: own, onclick: () => { sel = i; draw(); },
+      data: { "aria-pressed": i === sel, "aria-label": keyName(i) + ": " + label(own).say },
+      style: { left: at(k.x), top: at(k.y), width: "calc(" + (k.w - .06) + " * var(--u))", height: "calc(" + (k.h - .06) + " * var(--u))" }
+    }, /^\d+$/.test(k.label) ? el("small", { className: "num" }, k.label) : "", el("b", { className: size }, lb.k), lb.h ? el("small", {}, lb.h) : ""));
   });
-  b.style.width = W + "px"; b.style.height = H + "px";
+  if (focus) b.querySelectorAll(".key")[sel].focus();
+
+  const list = a => a.join(", ").replace(/, (\d+)$/, " and $1"), found = routes(), lost = layers.map((_, i) => i).filter(i => !found.has(i));
+  const lit = ["farthest", "middle", "closest"].filter((_, i) => ledOn(cur, i)), r = bootRoute();
+  $("notes").replaceChildren(
+    el("p", {}, "On layer " + cur + " the keypad lights " + (lit.length === 3 ? "all three LEDs." : lit.length ? "the " + lit.join(" and ") + " LED" + (lit.length > 1 ? "s." : ".") : "no LEDs.") +
+      (layers[cur].includes("KC_TRNS") ? cur ? " Grey keys are see-through: they do what the layer below does." : " Blank keys do nothing." : "")),
+    lost.length ? el("p", {}, "No key leads to layer" + (lost.length > 1 ? "s " : " ") + list(lost) + ", so " + (lost.length > 1 ? "they are" : "it is") + " unused.") : "",
+    el("p", {}, r ? "For flashing mode, " + r + "." : "No key puts the keypad in flashing mode. Hold key 01 while plugging it in instead."));
 }
 
-function assign(kc) {
-  layers[cur][sel] = kc; setDirty(true);
-  if (sel < S.layout.length - 1) sel++;
-  drawAll();
-}
-
-const GROUPS = [
-  ["Letters", "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("").map(c => "KC_" + c)],
-  ["Numbers", "1234567890".split("").map(c => "KC_" + c)],
-  ["Symbols", ["KC_GRV","KC_MINS","KC_EQL","KC_LBRC","KC_RBRC","KC_BSLS","KC_SCLN","KC_QUOT","KC_COMM","KC_DOT","KC_SLSH"]],
-  ["Editing", ["KC_ESC","KC_TAB","KC_SPC","KC_ENT","KC_BSPC","KC_DEL","KC_INS","KC_CAPS","KC_PSCR","KC_SCRL","KC_PAUS","KC_APP"]],
-  ["Navigation", ["KC_UP","KC_DOWN","KC_LEFT","KC_RGHT","KC_HOME","KC_END","KC_PGUP","KC_PGDN"]],
-  ["Modifiers", ["KC_LCTL","KC_LSFT","KC_LALT","KC_LGUI","KC_RCTL","KC_RSFT","KC_RALT","KC_RGUI"]],
-  ["Function keys", Array.from({ length: 24 }, (_, i) => "KC_F" + (i + 1))],
-  ["Numpad", ["KC_P7","KC_P8","KC_P9","KC_P4","KC_P5","KC_P6","KC_P1","KC_P2","KC_P3","KC_P0","KC_PDOT","KC_PENT","KC_PPLS","KC_PMNS","KC_PAST","KC_PSLS","KC_NUM"]],
-  ["Media", ["KC_MUTE","KC_VOLD","KC_VOLU","KC_MPLY","KC_MPRV","KC_MNXT","KC_MSTP","KC_CALC","KC_MAIL","KC_WHOM","KC_MYCM"]],
-  ["Backlight", ["BL_TOGG","BL_DOWN","BL_UP","BL_BRTG","BL_ON","BL_OFF","BL_STEP"]],
-  ["Special", ["KC_TRNS","KC_NO","QK_BOOT","QK_RBT","EE_CLR"]],
-];
-
-function drawPalette() {
-  const p = document.getElementById("palette"); p.innerHTML = "";
-  const k = S.layout[sel], h = document.createElement("div");
-  h.innerHTML = '<div class="row"><b id="selName"></b> <span class="muted" id="selCode"></span></div>';
-  p.appendChild(h);
-  document.getElementById("selName").textContent = "Key " + (k.label || sel) + " on layer " + cur + ":";
-  document.getElementById("selCode").textContent = layers[cur][sel];
-
-  const adv = document.createElement("div");
-  adv.innerHTML = '<h2>Layers and hold actions</h2>' +
-    '<div class="row"><select id="lt"><option value="MO">MO: layer while held</option><option value="TO">TO: switch to layer</option>' +
-    '<option value="TG">TG: toggle layer</option><option value="TT">TT: hold, or tap to toggle</option>' +
-    '<option value="LT">LT: tap for this key, hold for layer</option></select> <select id="ln"></select> <button id="ltApply">Set</button></div>' +
-    '<div class="row"><select id="mt"><option value="LCTL">Ctrl</option><option value="LSFT">Shift</option><option value="LALT">Alt</option>' +
-    '<option value="LGUI">Win</option></select> <span class="muted">held, this key tapped</span> <button id="mtApply">Set</button></div>' +
-    '<div class="row"><input type="text" id="raw" placeholder="any QMK keycode, e.g. LCTL(KC_C)" size="28"> <button id="rawApply">Set</button></div>';
-  p.appendChild(adv);
-  const ln = document.getElementById("ln");
-  for (let i = 0; i < layers.length; i++) { const o = document.createElement("option"); o.value = i; o.textContent = "layer " + i; ln.appendChild(o); }
-  const tapOf = kc => { const m = kc.match(/^(?:LT\(\d+,|MT\([A-Z_|]+,|[A-Z]+_T\()(.+)\)$/); return m ? m[1] : kc; };
-  document.getElementById("ltApply").onclick = () => {
-    const t = document.getElementById("lt").value, n = ln.value;
-    if (t === "LT") { const tap = tapOf(layers[cur][sel]); if (!L[tap]) return alert("Give the key a plain keycode first; LT taps it."); assign("LT(" + n + "," + tap + ")"); }
-    else assign(t + "(" + n + ")");
-  };
-  document.getElementById("mtApply").onclick = () => {
-    const tap = tapOf(layers[cur][sel]); if (!L[tap]) return alert("Give the key a plain keycode first; it is what a tap sends.");
-    assign(document.getElementById("mt").value + "_T(" + tap + ")");
-  };
-  document.getElementById("rawApply").onclick = () => { const v = document.getElementById("raw").value.trim().replace(/\s+/g, ""); if (v) assign(v); };
-
-  GROUPS.forEach(([name, codes]) => {
-    const t = document.createElement("h2"); t.textContent = name; p.appendChild(t);
-    const g = document.createElement("div"); g.className = "grid";
-    codes.forEach(c => { const b = document.createElement("button"); b.textContent = label(c).k; b.title = c; b.onclick = () => assign(c); g.appendChild(b); });
-    p.appendChild(g);
+// the shortest way from layer 0 to every layer that keys lead to: layer -> steps
+function routes() {
+  const found = new Map([[0, []]]);
+  for (const [l, steps] of found) layers[l].forEach((own, i) => {
+    const m = (own === "KC_TRNS" ? layers[0][i] : own).match(/^(MO|TO|TG|TT|DF|LT|PDF)\((\d+)/);
+    if (m && +m[2] < layers.length && !found.has(+m[2])) found.set(+m[2], [...steps, { key: i, hold: /MO|TT|LT/.test(m[1]) }]);
   });
+  return found;
 }
 
-function drawAll() { drawTabs(); drawBoard(); drawPalette(); }
-
-function bootHint() {
-  // where is QK_BOOT, and which key reaches its layer from layer 0?
-  for (let l = 0; l < layers.length; l++) {
+// How to reach the bootloader with the keymap being shown, or null
+function bootRoute() {
+  for (const [l, steps] of routes()) {
     const i = layers[l].indexOf("QK_BOOT"); if (i < 0) continue;
-    const name = j => "key " + (S.layout[j].label || j);
-    if (l === 0) return "press " + name(i);
-    const via = layers[0].findIndex(kc => kc === "MO(" + l + ")" || kc === "TT(" + l + ")" || kc.startsWith("LT(" + l + ","));
-    if (via >= 0) return "hold " + name(via) + " and press " + name(i);
-    return "switch to layer " + l + " and press " + name(i);
+    const parts = [];
+    [...steps, { key: i }].forEach(s => { const last = parts[parts.length - 1]; if (last && last.key === s.key) last.n++; else parts.push({ ...s, n: 1 }); });
+    return parts.map(s => (s.hold ? "hold " : "press ") + keyName(s.key).replace(/^K/, "k") + ["", "", " twice", " three times", " four times", " five times", " six times", " seven times"][s.n]).join(", then ");
   }
   return null;
 }
 
-function banner(text, warn) {
-  const b = document.getElementById("banner");
-  b.style.display = text ? "block" : "none"; b.textContent = text || ""; b.className = warn ? "warn" : "";
+function assign(kc) { layers[cur][sel] = kc; setDirty(true); draw(); }
+// a new tap key keeps what the key does when held
+function pick(kc) { const h = holdOf(layers[cur][sel]); assign(h && canHold(kc) ? withHold(kc, h) : kc); }
+const withHold = (tap, h) => !h ? tap : /^\d+$/.test(h) ? "LT(" + h + "," + tap + ")" : h + "_T(" + tap + ")";
+
+const KB = [  // main block and cursor keys: keycode, width; a number is a gap
+  ["KC_ESC", 1, "KC_F1", "KC_F2", "KC_F3", "KC_F4", .5, "KC_F5", "KC_F6", "KC_F7", "KC_F8", .5, "KC_F9", "KC_F10", "KC_F11", "KC_F12", .25, "KC_PSCR", "KC_SCRL", "KC_PAUS"],
+  ["KC_GRV", "KC_1", "KC_2", "KC_3", "KC_4", "KC_5", "KC_6", "KC_7", "KC_8", "KC_9", "KC_0", "KC_MINS", "KC_EQL", ["KC_BSPC", 2], .25, "KC_INS", "KC_HOME", "KC_PGUP"],
+  [["KC_TAB", 1.5], "KC_Q", "KC_W", "KC_E", "KC_R", "KC_T", "KC_Y", "KC_U", "KC_I", "KC_O", "KC_P", "KC_LBRC", "KC_RBRC", ["KC_BSLS", 1.5], .25, "KC_DEL", "KC_END", "KC_PGDN"],
+  [["KC_CAPS", 1.75], "KC_A", "KC_S", "KC_D", "KC_F", "KC_G", "KC_H", "KC_J", "KC_K", "KC_L", "KC_SCLN", "KC_QUOT", ["KC_ENT", 2.25]],
+  [["KC_LSFT", 2.25], "KC_Z", "KC_X", "KC_C", "KC_V", "KC_B", "KC_N", "KC_M", "KC_COMM", "KC_DOT", "KC_SLSH", ["KC_RSFT", 2.75], 1.25, "KC_UP"],
+  [["KC_LCTL", 1.25], ["KC_LGUI", 1.25], ["KC_LALT", 1.25], ["KC_SPC", 6.25], ["KC_RALT", 1.25], ["KC_RGUI", 1.25], ["KC_APP", 1.25], ["KC_RCTL", 1.25], .25, "KC_LEFT", "KC_DOWN", "KC_RGHT"],
+];
+const NUM = [["KC_NUM", "KC_PSLS", "KC_PAST", "KC_PMNS"], ["KC_P7", "KC_P8", "KC_P9", ["KC_PPLS", 1, 2]], ["KC_P4", "KC_P5", "KC_P6"],
+  ["KC_P1", "KC_P2", "KC_P3", ["KC_PENT", 1, 2]], [["KC_P0", 2], "KC_PDOT"]];
+
+function pickBtn(kc, text, style) {
+  return el("button", { title: kc, onclick: () => pick(kc), style, data: { "aria-pressed": tapOf(layers[cur][sel]) === kc, "aria-label": label(kc).k } }, text || label(kc).k);
+}
+function caps(cls, rows, gapAfterFirst) {
+  const box = el("div", { className: cls });
+  rows.forEach((row, r) => {
+    let x = 0; const y = r + (gapAfterFirst && r ? .25 : 0);
+    row.forEach(c => {
+      if (typeof c === "number") { x += c; return; }
+      const [kc, w = 1, h = 1] = Array.isArray(c) ? c : [c], u = v => "calc(" + v + " * var(--k))";
+      const text = kc === "KC_NUM" ? "Lock" : label(kc).k.replace(/^(Num|R) /, "");
+      const b = pickBtn(kc, text, { left: u(x), top: u(y), width: u(w - .08), height: u(h - .08) });
+      if (w === 1 && text.length > 3) b.className = "tight";
+      box.append(b);
+      x += w;
+    });
+  });
+  return box;
+}
+const chips = (...codes) => el("div", { className: "chips" }, ...codes.map(c => pickBtn(c)));
+
+function drawSide() {
+  const kc = layers[cur][sel], tap = tapOf(kc), hold = holdOf(kc), side = $("side"), top = side.scrollTop;
+  const active = document.activeElement, back = side.contains(active) ? [...side.querySelectorAll("button, input")].indexOf(active) : -1;
+  const holdBtn = (h, text) => el("button", { disabled: !canHold(tap), onclick: () => assign(withHold(tap, h)), data: { "aria-pressed": canHold(tap) && hold === h } }, text);
+  const raw = el("input", { id: "raw", value: kc, spellcheck: false, data: { "aria-label": "QMK keycode" } });
+  side.replaceChildren(
+    el("p", { id: "what" }, keyName(sel) + ": " + label(kc).say),
+    el("h2", {}, "Tap"), caps("kbd", KB, true),
+    el("h2", {}, "Hold"),
+    el("div", { className: "chips" }, holdBtn("", "Same as tap"), ...["LCTL", "LSFT", "LALT", "LGUI"].map(m => holdBtn(m, MODS[m])),
+      ...layers.map((_, i) => i).filter(i => i !== cur).map(i => holdBtn(String(i), "Layer " + i))),
+    el("div", { className: "cols" },
+      el("div", {}, el("h2", {}, "Layer keys"),
+        el("table", {}, ...["MO", "TO", "TG", "TT"].map(v => el("tr", {}, el("th", { scope: "row" }, { MO:"While held", TO:"Switch to", TG:"Turn on or off", TT:"Hold or tap" }[v]),
+          ...layers.map((_, i) => el("td", {}, el("button", { title: VERB[v][1].replace("#", i), onclick: () => assign(v + "(" + i + ")"),
+            data: { "aria-pressed": kc === v + "(" + i + ")", "aria-label": VERB[v][1].replace("#", i) } }, String(i)))))))),
+      el("div", {}, el("h2", {}, "Keypad"), chips("KC_TRNS", "KC_NO", "QK_BOOT", "QK_RBT", "EE_CLR"),
+        el("h2", {}, "Keypad light"), chips("BL_TOGG", "BL_DOWN", "BL_UP", "BL_BRTG", "BL_ON", "BL_OFF", "BL_STEP"))),
+    el("div", { className: "cols" },
+      el("div", { className: "fit" }, el("h2", {}, "Number pad"), caps("num-pad", NUM)),
+      el("div", {}, el("h2", {}, "Media and apps"), chips("KC_MUTE", "KC_VOLD", "KC_VOLU", "KC_MPRV", "KC_MPLY", "KC_MNXT", "KC_MSTP", "KC_CALC", "KC_MAIL", "KC_WHOM", "KC_MYCM"),
+        el("h2", {}, "More function keys"), chips(...Array.from({ length: 12 }, (_, i) => "KC_F" + (i + 13))))),
+    el("h2", {}, "QMK keycode"),
+    el("form", { onsubmit: e => { e.preventDefault(); const v = raw.value.replace(/\s+/g, ""); if (v) assign(v); } }, raw, el("button", {}, "Set")),
+    el("p", { className: "soft" }, "For anything not shown above, such as LCTL(KC_C) for Ctrl+C."));
+  side.scrollTop = top;
+  if (back >= 0) side.querySelectorAll("button, input")[back]?.focus({ preventScroll: true });
 }
 
-function poll() {
+function draw() { drawTabs(); drawBoard(); drawSide(); }
+
+// ---- build, flash, read
+
+function busy(on) {
+  ["flash", "build", "read"].forEach(id => $(id).disabled = on);
+  $("cancel").hidden = !on;
+}
+function showLog(on) { $("log").hidden = !on; $("logBtn").textContent = on ? "Hide log" : "Show log"; $("logBtn").setAttribute("aria-expanded", on); }
+function setPress(keys) { if (String(keys) !== String(press)) { press = keys; drawBoard(); } }
+
+let route = null;  // another way into the bootloader, if the keymap shown is what the keypad has
+function poll(kind) {
   api("/api/job?since=" + logNext).then(j => {
-    const log = document.getElementById("log");
+    const log = $("log");
     if (j.lines.length) { log.textContent += j.lines.join("\n") + "\n"; log.scrollTop = log.scrollHeight; }
     logNext = j.next;
     if (j.lines.some(l => l.startsWith("Razer bootloader found"))) found = true;
     if (j.state === "running") {
-      document.getElementById("status").textContent = j.step + " …";
-      if (j.step === "waiting for the bootloader") {
-        if (found) banner("Flashing. Don't unplug the keypad.");
-        else {
-          const h = bootHint();
-          banner("Put the keypad in its bootloader now: " + (h ? h : "unplug it, hold key 01 and plug it back in") +
-                 ". (Or hold key 01 while plugging it in.)");
-        }
-      }
-    } else {
-      clearInterval(polling); polling = null;
-      document.getElementById("flash").disabled = document.getElementById("build").disabled = false;
-      if (j.state === "done") { banner(j.step === "flashed" ? "Flashed. The keypad restarts with the new keymap." : "Built."); document.getElementById("status").textContent = j.step; }
-      else if (j.state === "failed") { banner("Something went wrong; see the log below.", true); document.getElementById("status").textContent = "failed"; }
+      if (j.step !== "waiting for the bootloader") return say("Building the firmware. This takes about half a minute.");
+      setPress(found ? [] : [0]);
+      if (found) say(kind === "read" ? "Reading. Leave the keypad plugged in." : "Flashing. Leave the keypad plugged in.");
+      else say("Unplug the keypad, hold key 01 (top left) and plug it back in." + (route ? " Or, " + route + "." : ""));
+      return;
     }
-  }).catch(e => { clearInterval(polling); polling = null; banner("Lost contact with the editor program: " + e.message, true); });
+    clearInterval(polling); polling = null; busy(false); setPress([]);
+    if (j.state === "done" && kind === "read") {
+      const same = JSON.stringify(j.layers) === JSON.stringify(layers);
+      layers = j.layers; cur = Math.min(cur, layers.length - 1);
+      if (!same) setDirty(true);
+      draw(); say(same ? "The keypad has this same keymap." : "This is the keymap on your keypad. Save to keep it.");
+    } else if (j.state === "done") say(kind === "flash" ? "Flashed. The keypad is restarting with this keymap." : "Built. The firmware is ready to flash.");
+    else { const why = log.textContent.match(/^error: (.*)$/m); say(why ? why[1] : kind === "read" ? "The keymap could not be read. The log says why." : "That did not work. The log says why.", true); showLog(true); }
+  }).catch(e => { clearInterval(polling); polling = null; busy(false); setPress([]); say("Lost contact with the editor program: " + e.message, true); });
 }
 
-function start(flash) {
-  if (flash && !bootHint() && !confirm("This keymap has no QK_BOOT key. Updating it later will need key 01 held while plugging in. Continue?")) return;
-  document.getElementById("log").textContent = ""; logNext = 0; found = false;
-  document.getElementById("flash").disabled = document.getElementById("build").disabled = true;
-  banner(flash ? "Building … then you will be asked to put the keypad in its bootloader." : "Building …");
-  api("/api/build", { layers, flash }).then(() => { setDirty(false); polling = setInterval(poll, 700); })
-    .catch(e => { banner(e.message, true); document.getElementById("flash").disabled = document.getElementById("build").disabled = false; });
+function start(kind) {
+  $("more").open = false; $("log").textContent = ""; logNext = 0; found = false; busy(true);
+  const r = bootRoute(); route = r && "if this keymap is already on it, " + r;
+  say(kind === "read" ? "Looking for the keypad." : "Saving and building.");
+  (kind === "read" ? api("/api/read", {}) : api("/api/build", { layers, flash: kind === "flash" }))
+    .then(() => { if (kind !== "read") setDirty(false); polling = setInterval(() => poll(kind), 600); })
+    .catch(e => { say(e.message, true); busy(false); });
+}
+
+function checkPlug() {
+  api("/api/keypad").then(r => {
+    $("plug").textContent = { qmk: "Keypad connected", bootloader: "Keypad ready to flash", none: "Keypad not connected" }[r.keypad] || "";
+    $("plug").className = r.keypad === "none" ? "soft" : "soft in";
+  }).catch(() => {});
 }
 
 function load() {
   return api("/api/state").then(s => {
     S = s; layers = s.km.layers.map(l => l.slice()); cur = Math.min(cur, layers.length - 1); setDirty(false);
-    if (s.km.error) banner("Could not read the keymap file (" + s.km.error + "); showing the defaults.", true);
-    else if (!s.km.exists) banner("New keymap: starting from the default layout. It is saved when you press Save or Build.");
-    drawAll();
+    if (s.platform === "win32") { L.KC_LGUI = MODS.LGUI = "Win"; L.KC_RGUI = MODS.RGUI = "R Win"; }
+    if (s.km.error) say("Could not read the keymap file (" + s.km.error + "). These are the defaults.", true);
+    else if (!s.km.exists) say("New keymap, starting from the defaults.");
+    draw();
   });
 }
 
-document.getElementById("save").onclick = () => api("/api/save", { layers }).then(r => { setDirty(false); banner("Saved to " + r.saved); }).catch(e => banner(e.message, true));
-document.getElementById("revert").onclick = () => { if (!dirty || confirm("Throw away unsaved changes?")) load(); };
-document.getElementById("defaults").onclick = () => { if (confirm("Replace every layer with the default keymap?")) { layers = S.defaults.map(l => l.slice()); cur = 0; setDirty(true); drawAll(); } };
-document.getElementById("addLayer").onclick = () => { layers.push(Array(S.layout.length).fill("KC_TRNS")); cur = layers.length - 1; setDirty(true); drawAll(); };
-document.getElementById("delLayer").onclick = () => { if (confirm("Remove layer " + (layers.length - 1) + "?")) { layers.pop(); cur = Math.min(cur, layers.length - 1); setDirty(true); drawAll(); } };
-document.getElementById("export").onclick = () => {
+const menu = (id, fn) => $(id).onclick = () => { $("more").open = false; fn(); };
+const replace = ls => { layers = ls; cur = 0; setDirty(true); draw(); };
+$("save").onclick = () => api("/api/save", { layers }).then(() => { setDirty(false); say("Saved. Flash it to use it on the keypad."); }).catch(e => say(e.message, true));
+$("read").onclick = () => { if (!dirty || confirm("Reading replaces your unsaved changes. Continue?")) start("read"); };
+$("flash").onclick = () => start("flash");
+$("cancel").onclick = () => api("/api/cancel", {});
+$("logBtn").onclick = () => showLog($("log").hidden);
+menu("build", () => start("build"));
+menu("revert", () => { if (confirm("Throw away your unsaved changes?")) load(); });
+menu("defaults", () => { if (confirm("Replace every layer with the default keymap?")) replace(S.defaults.map(l => l.slice())); });
+menu("addLayer", () => { layers.push(Array(S.layout.length).fill("KC_TRNS")); cur = layers.length - 1; setDirty(true); draw(); });
+menu("delLayer", () => { if (confirm("Remove layer " + (layers.length - 1) + "?")) { layers.pop(); cur = Math.min(cur, layers.length - 1); setDirty(true); draw(); } });
+menu("export", () => {
   const blob = new Blob([JSON.stringify({ version: 1, keyboard: "razer/orbweaver/stock", keymap: "__KEYMAP__", layout: "LAYOUT", layers }, null, 4)], { type: "application/json" });
-  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "orbweaver___KEYMAP__.json"; a.click();
-};
-document.getElementById("import").onclick = () => document.getElementById("file").click();
-document.getElementById("file").onchange = e => {
+  el("a", { href: URL.createObjectURL(blob), download: "orbweaver___KEYMAP__.json" }).click();
+});
+menu("import", () => $("file").click());
+$("file").onchange = e => {
   const f = e.target.files[0]; if (!f) return;
   f.text().then(t => {
-    const j = JSON.parse(t), ls = j.layers;
-    if (!Array.isArray(ls) || !ls.length || ls.some(l => !Array.isArray(l) || l.length !== S.layout.length)) throw new Error("expected " + S.layout.length + " keys per layer");
-    layers = ls.slice(0, S.maxLayers).map(l => l.map(String)); cur = 0; setDirty(true); drawAll(); banner("Imported " + f.name + ". Save or build to keep it.");
-  }).catch(err => banner("Import failed: " + err.message, true));
+    const ls = JSON.parse(t).layers;
+    if (!Array.isArray(ls) || !ls.length || ls.some(l => !Array.isArray(l) || l.length !== S.layout.length)) throw new Error("it needs " + S.layout.length + " keys on every layer");
+    replace(ls.slice(0, S.maxLayers).map(l => l.map(String))); say("Imported " + f.name + ". Save to keep it.");
+  }).catch(err => say("Could not import " + f.name + ": " + err.message, true));
   e.target.value = "";
 };
-document.getElementById("build").onclick = () => start(false);
-document.getElementById("flash").onclick = () => start(true);
-window.addEventListener("beforeunload", e => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
-load().catch(e => banner("Could not load: " + e.message, true));
+document.addEventListener("click", e => { if (!$("more").contains(e.target)) $("more").open = false; });
+document.addEventListener("keydown", e => { if (e.key === "Escape") $("more").open = false; });
+// what would be lost by closing now; the desktop app asks this too
+function closeWarning() {
+  return polling ? "The keypad is being built for, read or flashed. Stop that and quit?" : dirty ? "Quit without saving your changes?" : "";
+}
+window.addEventListener("beforeunload", e => { if (closeWarning()) { e.preventDefault(); e.returnValue = ""; } });
+load().then(() => { checkPlug(); setInterval(checkPlug, 2000); }).catch(e => say("Could not load: " + e.message, true));
 </script>
 </body></html>
 """

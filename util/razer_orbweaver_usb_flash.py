@@ -193,6 +193,10 @@ class PyUsbDevice:
 
     def ctrl_out(self, req, value, data=b""):
         self._xfer(OUT, req, value, 0, bytes(data))
+        # The bootloader acknowledges a request before it has carried it out, and
+        # Linux is quick enough to read the status too early (0x7B or nothing came
+        # back for half the compares; none of 1000 with this pause).
+        time.sleep(0.002)
 
     def ctrl_in(self, req, value, length):
         return bytes(self._xfer(IN, req, value, 0, length))
@@ -250,7 +254,10 @@ def check_app(app):
 
 
 def status(dev):
-    return dev.ctrl_in(REQ_STATUS, 0, 1)[0]
+    reply = dev.ctrl_in(REQ_STATUS, 0, 1)
+    if reply not in (b"\x01", b"\xff"):
+        raise FlashError(f"unexpected status from the bootloader: {reply.hex() or 'nothing'}")
+    return reply[0]
 
 
 def flash(dev, app, log=print, reset=True):

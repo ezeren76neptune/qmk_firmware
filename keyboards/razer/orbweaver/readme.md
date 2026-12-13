@@ -126,9 +126,10 @@ D-pad on the fifth column). Razer's LED ids match OpenRazer's: backlight
     python3 util/razer_orbweaver_editor.py      # Linux / macOS
     py util\razer_orbweaver_editor.py           # Windows
 
-(run from the top of this repository) opens a page in the browser that shows the keypad. Click a key, pick its
+(run from the top of this repository) opens a page in the browser that shows the keypad. **Read from keypad** loads
+the keymap that is on it. Click a key, pick its
 keycode (letters, symbols, modifiers, F-keys, media, backlight, layer keys,
-tap/hold keys, or any QMK keycode typed in), then **Build & flash**. It saves
+tap/hold keys, or any QMK keycode typed in), then **Flash to keypad**. It saves
 `keyboards/razer/orbweaver/stock/keymaps/mine/keymap.json` (the keymap.json
 format QMK Configurator uses; `--keymap NAME` picks another folder), builds
 it, waits for the keypad's bootloader and writes it over USB; the page says
@@ -154,11 +155,30 @@ build or flash it started. It still needs Python 3 and this repository, which
 `OrbweaverKeymap.ini` in that folder points to. `uninstall.ps1` in the same
 folder removes it.
 
-On Linux, flashing also needs pyusb and permission to open the bootloader:
+On Linux it can also be installed as an app (application menu > Orbweaver
+Keymap), with the same editor in a window of its own:
 
-    pip install --user pyusb        # uses the system libusb-1.0
-    sudo cp util/udev/50-razer-orbweaver.rules /etc/udev/rules.d/
-    sudo udevadm control --reload-rules && sudo udevadm trigger
+    sudo dnf install python3-pyside6 python3-pyusb     # Fedora; or your distribution's packages
+    util/linux/install.sh                              # --uninstall removes it
+
+That fetches the libraries the firmware is built from, adds the menu entry for
+the current user and, with `sudo`, the udev rule that allows flashing without
+root (`util/udev/50-razer-orbweaver.rules`). The app runs from this
+repository. Without the app, reading and flashing on Linux still need pyusb
+and that rule; the rule's header says how to install it by hand. Tested on
+Fedora 44 (KDE, Wayland) with Docker: reading, building and flashing.
+
+#### Reading the keymap off the keypad
+
+    python3 util/razer_orbweaver_read_keymap.py [-o keymap.json]
+
+or **Read from keypad** in the editor, with the keypad in its bootloader. The
+bootloader cannot send flash contents, but it can compare them with data it is
+sent, so the tool finds each byte of the keymap by asking. It takes about 10
+seconds and does not erase or change the firmware; at the end it restarts the
+keypad. It works for firmware built from this repository, and is tested on
+Linux only. `--bin FILE` reads
+the keymap out of a built firmware file instead.
 
 Wear: NXP rates this flash for at least 10,000 erase cycles (typically
 100,000; LPC11U1x data sheet, Table 10). An update erases each sector once
