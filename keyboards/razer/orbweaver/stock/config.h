@@ -23,3 +23,10 @@
 
 /* For the EEPROM driver in stock.c: at least EECONFIG_SIZE, in whole words. */
 #define EEPROM_SIZE 40
+
+/* The feature report that carries the vendor requests on Windows (stock.c). */
+#define KEYBOARD_FEATURE_REPORT_ID 0x70
+#define KEYBOARD_FEATURE_REPORT_SIZE 31
+
+/* The chip has no unique id to make one from: it reported 32 zeros. */
+#define SERIAL_NUMBER_USE_HARDWARE_ID FALSE

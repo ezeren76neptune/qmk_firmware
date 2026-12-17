@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Read or change the keymap on a Razer Orbweaver running QMK, over USB.
 
-Recent firmware does both itself, in a moment (vendor request 0x04, see
-keyboards/razer/orbweaver/stock/stock.c). That needs Linux or macOS: the
-Windows keyboard driver does not pass such requests on.
+Recent firmware does both itself, in a moment (request 0x04, see
+keyboards/razer/orbweaver/stock/stock.c): a vendor request on Linux and
+macOS, a feature report on Windows.
 
 Otherwise the keymap can still be read through the bootloader. Razer's bootloader has no read command, but it does compare data with flash
 (request 0x87, see razer_orbweaver_usb_flash.py). Asking "is the next byte X?"
 gives the keymap back one byte at a time. Nothing is erased or written, except
 that leaving the bootloader marks the firmware valid again (as --exit does).
 
-The firmware has the keymap at a fixed place at its end, marked "KMAP". Before
+The firmware has the keymap at a fixed place at its end, marked "KMAP": always
+7 layers, the ones it was built without being all KC_TRNS. Before
 that was so, it was between two constant tables: the matrix pins of this
 controller board, and QMK's media key table. Every layer is compared once more as a whole
 before it is reported.
@@ -30,9 +31,9 @@ import time
 from pathlib import Path
 
 import razer_orbweaver_usb_flash as usbflash
-from razer_orbweaver_usb_flash import APP_BASE, APP_END, REQ_FINISH, REQ_VERIFY, FlashError
+from razer_orbweaver_usb_flash import APP_BASE, APP_END, REPLY_MAX, REQ_FINISH, REQ_VERIFY, FlashError, KeypadError, keypad_request
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))  # or the packaged app
 ROWS, COLS, MAX_LAYERS = 5, 6, 8
 SAVED_LAYERS, SAVED_BYTES = 7, 512  # saved_keymap_t in stock.c
 LAYER_BYTES = ROWS * COLS * 2
@@ -81,10 +82,9 @@ def read_word(flash, addr):
 def read_layers(flash, log=print):
     """Raw keycodes per layer, in matrix order."""
     if flash.same(KEYMAP_AT, KEYMAP_MARK):
-        addr, end = KEYMAP_AT + len(KEYMAP_MARK), b"\xFF" * LAYER_BYTES
         if flash.same(KEYMAP_AT, bytes(b ^ 0xFF for b in KEYMAP_MARK)):
             raise FlashError("the bootloader says every comparison matches; cannot read through it")
-        return _read_until(flash, addr, end, log)
+        return _trim(_read_until(flash, KEYMAP_AT + len(KEYMAP_MARK), None, log))
     # older firmware: constants are at the end of the firmware, so search down from the top
     for pins in range(APP_END - len(PINS), APP_BASE, -4):
         if flash.same(pins, PINS):
@@ -99,7 +99,7 @@ def read_layers(flash, log=print):
 def _read_until(flash, addr, end, log):
     log(f"keymap found at 0x{addr:04X}")
     layers = []
-    while addr < APP_END and not flash.same(addr, end):
+    while addr < APP_END and not (end and flash.same(addr, end)):
         if len(layers) == MAX_LAYERS:
             raise FlashError(f"no end of the keymap after {MAX_LAYERS} layers; was it built from this repository?")
         raw = b"".join(read_word(flash, a) for a in range(addr, addr + LAYER_BYTES, 4))
@@ -115,30 +115,47 @@ def _read_until(flash, addr, end, log):
 
 # --------------------------------------------------------------------------- asking QMK itself
 
+def _keymap_bytes():
+    """What request 0x04 has, in as many pieces as the connection needs."""
+    out = b""
+    while len(out) < SAVED_BYTES:
+        piece = keypad_request(0x04, len(out))
+        out += piece
+        if len(piece) < REPLY_MAX:  # asking past the end gets no reply at all over USB
+            break
+    return out
+
+
 def _ask_keypad():
-    """(device, its answer) or None: not there, older firmware, or no way to ask from here."""
-    if sys.platform == "win32":
-        return None
+    """The keymap as the keypad has it, or None: not there, older firmware, or no way to ask."""
     try:
-        import usb.core
-        dev = usb.core.find(idVendor=0xFEED, idProduct=0x0113)
-        return dev and (dev, bytes(dev.ctrl_transfer(0xC0, 0x04, 0, 0, SAVED_BYTES, timeout=1000)))
-    except (ImportError, ValueError, OSError):  # NoBackendError is a ValueError, USBError an OSError
+        return _keymap_bytes()
+    except KeypadError:
         return None
 
 
 def _unpack(answer):
-    """A saved keymap says how many layers it has; the built-in one comes without anything else."""
+    """A saved keymap says how many layers it has; the built-in one comes without
+    anything else, so its layers end with the last that is not all KC_TRNS."""
     count = len(answer) // LAYER_BYTES
     if len(answer) == SAVED_BYTES:
         count = min(struct.unpack_from("<I", answer, SAVED_LAYERS * LAYER_BYTES)[0], SAVED_LAYERS)
-    return [struct.unpack_from(f"<{ROWS * COLS}H", answer, i * LAYER_BYTES) for i in range(count)]
+    layers = [struct.unpack_from(f"<{ROWS * COLS}H", answer, i * LAYER_BYTES) for i in range(count)]
+    return layers if len(answer) == SAVED_BYTES else _trim(layers)
+
+
+def _trim(layers):
+    """Without the layers at the end that do nothing (all KC_TRNS), keeping one."""
+    keys = [r * COLS + c for r, c in _positions()]
+    while len(layers) > 1 and all(layers[-1][k] == 1 for k in keys):
+        layers = layers[:-1]
+    return layers
 
 
 def keypad_layers():
     """The keymap in use on the keypad, or None if it cannot be asked."""
     asked = _ask_keypad()
-    return to_layout(_unpack(asked[1])) if asked else None
+    return to_layout(_unpack(asked)) if asked else None
 
 
 def send_layers(layers):
@@ -150,28 +167,24 @@ def send_layers(layers):
     asked = _ask_keypad()
     if not asked:
         return False
-    if _unpack(asked[1]) == raw:
+    if _unpack(asked) == raw:
         return True
     blank = (1,) * (ROWS * COLS)  # KC_TRNS
     keys = b"".join(struct.pack(f"<{ROWS * COLS}H", *layer) for layer in raw + [blank] * (SAVED_LAYERS - len(raw)))
     words = struct.unpack(f"<{(SAVED_LAYERS * LAYER_BYTES + 4) // 2}H", keys + struct.pack("<I", len(raw)))
-    import usb.core
     problem = "it did not keep it"
     for _ in range(3):  # a request can get stuck while the keypad writes to its flash
         try:
-            dev = usb.core.find(idVendor=0xFEED, idProduct=0x0113)
-            if dev is None:
-                raise FlashError("the keypad was unplugged before it had the keymap")
             for i in range(0, len(words), 2):
-                dev.ctrl_transfer(0xC0, 0x80 + i // 2, words[i], words[i + 1], 6, timeout=500)
-            dev.ctrl_transfer(0xC0, 0xFF, 0, 0, 6, timeout=500)  # the last word: save it
+                keypad_request(0x80 + i // 2, words[i] | words[i + 1] << 16)
+            keypad_request(0xFF)  # the last word: save it
             deadline = time.monotonic() + 0.5
             while time.monotonic() < deadline:  # it is written after that request has been answered
                 time.sleep(0.02)
-                if _unpack(bytes(dev.ctrl_transfer(0xC0, 0x04, 0, 0, SAVED_BYTES, timeout=500))) == raw:
+                if _unpack(_keymap_bytes()) == raw:
                     return True
-        except usb.core.USBError as e:
-            problem = str(e)
+        except KeypadError as e:
+            problem = e.problem
     raise FlashError(f"the keypad did not take the keymap: {problem}")
 
 
@@ -253,6 +266,40 @@ def keycode_value(text, values):
     raise ValueError(f"{text} is a keycode that only a build understands")
 
 
+def firmware_with_layers(image, layers):
+    """A firmware .bin with this keymap in place of the one it was built with:
+    the same bytes a build of it gives, without the compiler. ValueError if the
+    keymap needs a build."""
+    start = KEYMAP_AT - APP_BASE
+    if len(image) != APP_END - APP_BASE or image[start:start + len(KEYMAP_MARK)] != KEYMAP_MARK:
+        raise ValueError("that firmware has no keymap at a fixed place to change")
+    raw = to_matrix(layers)
+    if not 1 <= len(raw) <= SAVED_LAYERS:
+        raise ValueError(f"a keymap has 1 to {SAVED_LAYERS} layers")
+    keys = b"".join(struct.pack(f"<{ROWS * COLS}H", *layer) for layer in raw)
+    end = start + len(KEYMAP_MARK)
+    keys += b"\x01\x00" * (SAVED_LAYERS * ROWS * COLS - len(keys) // 2)  # KC_TRNS
+    return image[:end] + keys + image[end + SAVED_LAYERS * LAYER_BYTES:]
+
+
+def read_keypad(log=print, wait=60, stop=lambda: False):
+    """The keymap on the keypad: from the running firmware, else through the bootloader."""
+    layers = keypad_layers()
+    if layers:
+        log("read from the running firmware")
+        return layers
+    dev = usbflash.open_bootloader(wait, log=log, stop=stop)
+    log("Razer bootloader found")
+    try:
+        return to_layout(read_layers(UsbFlash(dev), log))
+    finally:
+        try:
+            dev.ctrl_out(REQ_FINISH, 0)  # back to QMK; the keypad resets mid-request
+        except FlashError:
+            pass
+        dev.close()
+
+
 def _positions():
     """[row, column] of every key, in LAYOUT order."""
     kb = json.loads((REPO / "keyboards/razer/orbweaver/stock/keyboard.json").read_text(encoding="utf-8"))
@@ -298,22 +345,10 @@ def main(argv=None):
                 raise FlashError("no keypad here that can save a keymap; build and flash the firmware instead")
             log("sent; the keypad uses this keymap now")
             return 0
-        layers = None if args.bin else keypad_layers()
-        if layers:
-            log("read from the running firmware")
-        elif args.bin:
+        if args.bin:
             layers = to_layout(read_layers(FileFlash(Path(args.bin).read_bytes()), log))
         else:
-            dev = usbflash.open_bootloader(args.wait)
-            log("Razer bootloader found")
-            try:
-                layers = to_layout(read_layers(UsbFlash(dev), log))
-            finally:
-                try:
-                    dev.ctrl_out(REQ_FINISH, 0)  # back to QMK; the keypad resets mid-request
-                except FlashError:
-                    pass
-                dev.close()
+            layers = read_keypad(log, args.wait)
     except (FlashError, OSError, ValueError, KeyError) as e:
         log(f"error: {e}")
         return 1

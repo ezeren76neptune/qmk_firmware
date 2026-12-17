@@ -394,6 +394,23 @@ const USB_Descriptor_HIDReport_Datatype_t PROGMEM SharedReport[] = {
     HID_RI_END_COLLECTION(0),
 #endif
 
+#ifdef KEYBOARD_FEATURE_REPORT_ID
+    // A feature report for the keyboard's own use, for programs on hosts that
+    // pass no vendor requests on (Windows). Its own collection: the system
+    // keeps the keyboard ones to itself.
+    HID_RI_USAGE_PAGE(16, 0xFF51),         // Vendor Defined
+    HID_RI_USAGE(8, 0x01),
+    HID_RI_COLLECTION(8, 0x01),            // Application
+        HID_RI_REPORT_ID(8, KEYBOARD_FEATURE_REPORT_ID),
+        HID_RI_USAGE(8, 0x02),
+        HID_RI_LOGICAL_MINIMUM(8, 0x00),
+        HID_RI_LOGICAL_MAXIMUM(16, 0x00FF),
+        HID_RI_REPORT_COUNT(8, KEYBOARD_FEATURE_REPORT_SIZE),
+        HID_RI_REPORT_SIZE(8, 0x08),
+        HID_RI_FEATURE(8, HID_IOF_DATA | HID_IOF_VARIABLE | HID_IOF_ABSOLUTE),
+    HID_RI_END_COLLECTION(0),
+#endif
+
 #ifdef PROGRAMMABLE_BUTTON_ENABLE
     HID_RI_USAGE_PAGE(8, 0x0C),            // Consumer
     HID_RI_USAGE(8, 0x01),                 // Consumer Control

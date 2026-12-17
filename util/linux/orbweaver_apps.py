@@ -43,7 +43,7 @@ from pathlib import Path
 
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "orbweaver-keymap" / "apps.json"
 STATE = Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / "orbweaver-keymap.json"
-LAYOUT = Path(__file__).resolve().parents[2] / "keyboards/razer/orbweaver/stock/keyboard.json"
+LAYOUT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2])) / "keyboards/razer/orbweaver/stock/keyboard.json"
 COLS = 6
 POLL = 0.004  # shorter than the keypad's 5 ms debounce, so no tap is missed
 LAPSE = 0.25  # the keypad may have taken its keys back after this long without a request

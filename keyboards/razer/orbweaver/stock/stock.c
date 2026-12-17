@@ -8,6 +8,7 @@
 #include "lpc11u_iap.h"
 #include "eeprom_driver.h"
 #include "nvm_eeprom_eeconfig_internal.h"
+#include "usb_descriptor.h"
 
 #ifdef BACKLIGHT_ENABLE
 extern backlight_config_t backlight_config; /* quantum/backlight/backlight.c */
@@ -174,8 +175,17 @@ static void save_record(void) {
     settings_changed = false;
 }
 
+/*
+ * The built-in keymap always has 7 layers: the linker script fills the ones the
+ * keymap leaves out with KC_TRNS. So a keymap written into a built firmware
+ * (razer_orbweaver_keymap.py) is the same as one it was built with, byte for byte.
+ */
+uint8_t keymap_layer_count(void) {
+    return SAVED_LAYERS;
+}
+
 uint16_t keycode_at_keymap_location(uint8_t layer, uint8_t row, uint8_t column) {
-    if (layer >= (saved ? SAVED_LAYERS : keymap_layer_count())) {
+    if (layer >= SAVED_LAYERS) {
         return KC_TRNS;
     }
     return (saved ? saved->keys : keymaps)[layer][row][column];
@@ -208,8 +218,8 @@ static void save_settings(void) {
         record = *saved;
     } else {
         memset(&record, 0xFF, sizeof(record));
-        record.layers = keymap_layer_count();
-        memcpy(record.keys, keymaps, record.layers * sizeof(record.keys[0]));
+        record.layers = SAVED_LAYERS;
+        memcpy(record.keys, keymaps, sizeof(record.keys));
     }
     save_record();
 }
@@ -236,7 +246,10 @@ static void saved_keymap_task(void) {
 
 /*
  * Live state and host keys, for the keymap editor and the application maps
- * (util/linux). Vendor request 0x01 (device to host) returns the active layers
+ * (util/linux). These are vendor requests; on Windows, which passes none on,
+ * the same go through a feature report (usb_request_kb() below).
+ *
+ * Vendor request 0x01 (device to host) returns the active layers
  * as a bit mask, then one byte per matrix row with the keys held down. Request
  * 0x02 returns the same and takes a mask in wValue and wIndex, one bit per
  * key (row * MATRIX_COLS + col): those keys are left to the host and do
@@ -264,14 +277,9 @@ static volatile uint32_t host_keys;
 static volatile bool     host_asked;
 static volatile bool     host_wants_bootloader;
 
-bool usb_vendor_request_kb(USBDriver *usbp) {
+/* Answers request with its argument: *reply is what goes back. False for one there is no such. */
+static bool keypad_request(uint8_t request, uint32_t value, const uint8_t **reply, uint16_t *size) {
     static uint8_t live[1 + MATRIX_ROWS];
-    const uint8_t  request = usbp->setup[1];
-    const uint16_t *arg    = (const uint16_t *)&usbp->setup[2];
-    const uint32_t value   = arg[0] | (uint32_t)arg[1] << 16;
-    if (usbp->setup[0] != (USB_RTYPE_DIR_DEV2HOST | USB_RTYPE_TYPE_VENDOR | USB_RTYPE_RECIPIENT_DEVICE)) {
-        return false;
-    }
     if (request >= ORBWEAVER_REQ_PUT_WORD) {
         ((uint32_t *)&record)[request - ORBWEAVER_REQ_PUT_WORD] = value;
         if (request == 0xFF) {
@@ -280,12 +288,11 @@ bool usb_vendor_request_kb(USBDriver *usbp) {
     } else if (request > ORBWEAVER_REQ_KEYMAP) {
         return false;
     }
-    if (request == ORBWEAVER_REQ_KEYMAP) {
-        if (saved) {
-            usbSetupTransfer(usbp, (uint8_t *)saved, sizeof(*saved), NULL);
-        } else {
-            usbSetupTransfer(usbp, (uint8_t *)keymaps, keymap_layer_count() * sizeof(keymaps[0]), NULL);
-        }
+    if (request == ORBWEAVER_REQ_KEYMAP) { /* from byte value on */
+        *reply = saved ? (const uint8_t *)saved : (const uint8_t *)keymaps;
+        *size  = saved ? sizeof(*saved) : sizeof(record.keys);
+        *reply += value;
+        *size = value < *size ? *size - value : 0;
         return true;
     }
     if (request == ORBWEAVER_REQ_HOST_KEYS) {
@@ -302,7 +309,51 @@ bool usb_vendor_request_kb(USBDriver *usbp) {
     for (uint8_t i = 0; i < MATRIX_ROWS; i++) {
         live[1 + i] = matrix_get_row(i);
     }
-    usbSetupTransfer(usbp, live, sizeof(live), NULL);
+    *reply = live;
+    *size  = sizeof(live);
+    return true;
+}
+
+/* The same through a feature report: a SET with the request and its argument,
+ * then a GET for the reply: its length, then as much of it as fits. */
+static uint8_t        feature[1 + KEYBOARD_FEATURE_REPORT_SIZE];
+static const uint8_t *feature_reply;
+static uint16_t       feature_size;
+
+static void feature_set(USBDriver *usbp) {
+    uint32_t value;
+    memcpy(&value, &feature[2], 4);
+    if (!keypad_request(feature[1], value, &feature_reply, &feature_size)) {
+        feature_size = 0;
+    }
+}
+
+bool usb_request_kb(USBDriver *usbp) {
+    const uint8_t  *setup = usbp->setup;
+    const uint16_t *arg   = (const uint16_t *)&setup[2];
+    if (setup[0] == (USB_RTYPE_DIR_DEV2HOST | USB_RTYPE_TYPE_VENDOR | USB_RTYPE_RECIPIENT_DEVICE)) {
+        const uint8_t *reply;
+        uint16_t       size;
+        if (!keypad_request(setup[1], arg[0] | (uint32_t)arg[1] << 16, &reply, &size)) {
+            return false;
+        }
+        usbSetupTransfer(usbp, (uint8_t *)reply, size, NULL);
+        return true;
+    }
+    if ((setup[0] & 0x7F) != (USB_RTYPE_TYPE_CLASS | USB_RTYPE_RECIPIENT_INTERFACE) || arg[0] != (0x0300 | KEYBOARD_FEATURE_REPORT_ID)) {
+        return false;
+    }
+    if (setup[1] == HID_REQ_SetReport) {
+        usbSetupTransfer(usbp, feature, sizeof(feature), feature_set);
+        return true;
+    }
+    if (setup[1] != HID_REQ_GetReport) {
+        return false;
+    }
+    feature[0] = KEYBOARD_FEATURE_REPORT_ID;
+    feature[1] = MIN(feature_size, KEYBOARD_FEATURE_REPORT_SIZE - 1);
+    memcpy(&feature[2], feature_reply, feature[1]);
+    usbSetupTransfer(usbp, feature, sizeof(feature), NULL);
     return true;
 }
 

@@ -1,0 +1,68 @@
+# Builds the Razer Orbweaver firmware and packages its keymap app for Linux and
+# Windows (util/razer_orbweaver_package.py), then checks that the two packages
+# carry the same firmware and code.
+name: Orbweaver app
+
+on:
+  push:
+    branches: [razer-orbweaver]
+    paths:
+      - "keyboards/razer/orbweaver/**"
+      - "util/razer_orbweaver_*.py"
+      - "util/linux/**"
+      - "util/udev/50-razer-orbweaver.rules"
+      - "tmk_core/protocol/**"
+      - ".github/workflows/orbweaver_app.yml"
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    container: ghcr.io/qmk/qmk_cli
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git submodule update --init --depth 1 lib/chibios lib/chibios-contrib lib/printf lib/lufa
+          make razer/orbweaver/stock:default SKIP_GIT=yes
+          sha256sum razer_orbweaver_stock_default.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: razer_orbweaver_stock_default.bin
+
+  app:
+    needs: firmware
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+      - run: pip install PySide6 pyinstaller pyusb
+      - run: python util/test_razer_orbweaver_keymap.py
+      - if: runner.os == 'Linux'
+        run: python util/linux/test_orbweaver_apps.py
+      - run: python util/razer_orbweaver_package.py razer_orbweaver_stock_default.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ runner.os }}
+          path: |
+            OrbweaverKeymap-*.tar.gz
+            OrbweaverKeymap-*.zip
+
+  same:
+    needs: app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+      - run: |
+          tar -xzf app-Linux/*.tar.gz OrbweaverKeymap/MANIFEST.txt -O > linux.txt
+          unzip -p app-Windows/*.zip OrbweaverKeymap/MANIFEST.txt | tr -d '\r' > windows.txt
+          cat linux.txt
+          diff linux.txt windows.txt && echo "Linux and Windows packages carry the same firmware and code"

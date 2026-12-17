@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 # Copyright 2026 QMK
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Desktop app for util/razer_orbweaver_editor.py: the same editor in a window
-of its own. Needs PySide6 with QtWebEngine. util/linux/install.sh adds it to
-the application menu."""
+"""Desktop app for util/razer_orbweaver_editor.py, on Linux and Windows: the
+same editor in a window of its own. Needs PySide6 with QtWebEngine. On Linux
+util/linux/install.sh adds it to the application menu, and it has the
+application maps (util/linux/orbweaver_apps.py).
+
+    razer_orbweaver_app.py                the window
+    razer_orbweaver_app.py --apps-service the service for application maps (Linux)
+"""
 
 import sys
 import threading
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE / "linux")]
 
 from PySide6.QtCore import QUrl
 from PySide6.QtGui import QIcon
@@ -15,9 +23,11 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import orbweaver_apps  # noqa: E402
 import razer_orbweaver_editor as editor  # noqa: E402
+
+orbweaver_apps = None
+if sys.platform.startswith("linux"):  # they follow the window in front through KWin
+    import orbweaver_apps  # noqa: E402
 
 APP_ID = "orbweaver-keymap"
 
@@ -54,10 +64,13 @@ class Window(QWebEngineView):
 
 
 def main():
+    if sys.argv[1:] == ["--apps-service"]:
+        return orbweaver_apps.main()
     app = QApplication(sys.argv)
     app.setApplicationName("Orbweaver Keymap")
     app.setDesktopFileName(APP_ID)
-    app.setWindowIcon(QIcon.fromTheme(APP_ID))
+    icon = Path(getattr(sys, "_MEIPASS", HERE.parent)) / "util" / "windows" / "orbweaver_keymap.ico"
+    app.setWindowIcon(QIcon.fromTheme(APP_ID, QIcon(str(icon))))
 
     # one window at a time: a second start brings up the first one
     other = QLocalSocket()
@@ -69,7 +82,7 @@ def main():
     single.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
     single.listen(APP_ID)
 
-    ed = editor.Editor("mine", "auto", orbweaver_apps)
+    ed = editor.Editor("mine", "auto", orbweaver_apps, private=True)
     server = editor.Server(("127.0.0.1", 0), editor.make_handler(ed))
     threading.Thread(target=server.serve_forever, daemon=True).start()
 

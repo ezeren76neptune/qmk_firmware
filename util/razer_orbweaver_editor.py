@@ -42,8 +42,13 @@ import razer_orbweaver_keymap as keypad_keymap
 REPO = Path(__file__).resolve().parents[1]
 KEYBOARD = "razer/orbweaver/stock"
 KB_DIR = REPO / "keyboards" / "razer" / "orbweaver" / "stock"
-FLASHER = REPO / "util" / "razer_orbweaver_usb_flash.py"
-READER = REPO / "util" / "razer_orbweaver_keymap.py"
+# The packaged app has no QMK tree to build in: it keeps keymaps per user and
+# writes them into the firmware it comes with (razer_orbweaver_keymap.firmware_with_layers).
+PACKAGED = hasattr(sys, "_MEIPASS")
+if PACKAGED:
+    KB_DIR = Path(sys._MEIPASS) / "keyboards" / "razer" / "orbweaver" / "stock"
+    PREBUILT = Path(sys._MEIPASS) / "firmware" / "razer_orbweaver_stock_default.bin"
+    USER_DIR = Path(os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "orbweaver-keymap"
 IMAGE = "ghcr.io/qmk/qmk_cli"
 VOLUME = "qmk_orbweaver"  # Windows: building in a Docker volume is far faster than a bind mount
 MAX_LAYERS = keypad_keymap.SAVED_LAYERS  # the most the keypad's three LEDs can show
@@ -74,7 +79,7 @@ def load_layout():
 
 
 def keymap_path(name):
-    return KB_DIR / "keymaps" / name / "keymap.json"
+    return (USER_DIR / "keymaps" if PACKAGED else KB_DIR / "keymaps") / name / "keymap.json"
 
 
 def load_keymap(name, nkeys):
@@ -124,7 +129,9 @@ def save_keymap(name, layers):
 # --------------------------------------------------------------------------- build backends
 
 def detect_builder(pref):
-    """('qmk' | 'docker' | None, explanation)"""
+    """('qmk' | 'docker' | 'prebuilt' | None, explanation)"""
+    if PACKAGED:
+        return "prebuilt", "the firmware that came with this app, with the keymap written into it"
     notes = []
     if pref in ("auto", "qmk"):
         if shutil.which("qmk") and shutil.which("arm-none-eabi-gcc"):
@@ -287,6 +294,17 @@ def build_docker_volume(job, keymap):
 
 
 def build(job, builder, keymap):
+    if builder == "prebuilt":
+        try:
+            layers = load_keymap(keymap, len(load_layout()))["layers"]
+            image = keypad_keymap.firmware_with_layers(PREBUILT.read_bytes(), layers)
+        except ValueError as e:
+            job.log(f"error: {e}. That takes a build from the QMK source (util/razer_orbweaver_editor.py there).")
+            return None
+        out = Path(tempfile.gettempdir()) / bin_name(keymap)
+        out.write_bytes(image)
+        job.log(f"firmware: {PREBUILT.name} with this keymap")
+        return out
     if builder == "qmk":
         ok = build_qmk(job, keymap)
     elif sys.platform == "win32":
@@ -301,6 +319,13 @@ def build(job, builder, keymap):
         job.log("The firmware no longer fits in the 16 KiB Razer's bootloader can write. "
                 "Remove features from the keymap (or turn others off in keyboards/razer/orbweaver/stock/rules.mk).")
     return None
+
+
+def job_logger(job):
+    """A print() for the flasher and the keymap reader: progress lines come with end=""."""
+    def log(*parts, end="\n", **_):
+        job.log(" ".join(str(p) for p in parts).strip("\r"), progress=end == "")
+    return log
 
 
 def run_job(job, keymap, builder_pref, flash):
@@ -322,9 +347,14 @@ def run_job(job, keymap, builder_pref, flash):
             job.step = "built"
             return
         job.step = "waiting for the bootloader"
-        rc = run_streamed(job, [sys.executable, "-u", str(FLASHER), str(fw), "--wait", "300"])
-        job.state = "done" if rc == 0 and not job.cancelled else "failed"
-        job.step = "flashed" if job.state == "done" else "flash failed"
+        keypad_keymap.usbflash.flash_file(fw.read_bytes(), job_logger(job), 300, stop=lambda: job.cancelled)
+        job.log("done")
+        job.state = "done"
+        job.step = "flashed"
+    except keypad_keymap.FlashError as e:
+        job.log(f"error: {e}")
+        job.state = "failed"
+        job.step = "flash failed"
     except Exception as e:  # report anything unexpected in the page instead of dying silently
         job.log(f"error: {e!r}")
         job.state = "failed"
@@ -333,13 +363,12 @@ def run_job(job, keymap, builder_pref, flash):
 def run_read_job(job, nkeys):
     try:
         job.step = "waiting for the bootloader"
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "keymap.json"
-            rc = run_streamed(job, [sys.executable, "-u", str(READER), "-o", str(out), "--wait", "300"])
-            if rc == 0 and not job.cancelled:
-                job.layers = validate_layers(json.loads(out.read_text(encoding="utf-8"))["layers"], nkeys)
-        job.step = "read" if job.layers else "read failed"
-        job.state = "done" if job.layers else "failed"
+        job.layers = validate_layers(keypad_keymap.read_keypad(job_logger(job), 300, lambda: job.cancelled), nkeys)
+        job.step = "read"
+        job.state = "done"
+    except keypad_keymap.FlashError as e:
+        job.log(f"error: {e}")
+        job.state = "failed"
     except Exception as e:  # as in run_job
         job.log(f"error: {e!r}")
         job.state = "failed"
@@ -348,8 +377,12 @@ def run_read_job(job, nkeys):
 def keypad_status():
     """'qmk' | 'bootloader' | 'none', or None where there is no sysfs to ask."""
     usb = Path("/sys/bus/usb/devices")
-    if not usb.is_dir():
-        return None
+    if not usb.is_dir():  # Windows: ask the keypad itself
+        try:
+            keypad_keymap.keypad_request(0x01)
+            return "qmk"
+        except keypad_keymap.KeypadError:
+            return "bootloader" if keypad_keymap.usbflash.bootloader_present() else "none"
     ids = set()
     for d in usb.iterdir():
         try:
@@ -365,29 +398,16 @@ stopping = threading.Event()  # set when the program ends; libusb crashes if it 
 def live_states():
     """What the keypad is doing, until stopping is set: (problem, reply) whenever it changes,
     where reply is the 6 bytes of ORBWEAVER_REQ_LIVE_STATE (stock.c) or None."""
-    if sys.platform == "win32":  # the keyboard's own driver does not pass vendor requests on
-        yield "unsupported", None
-        return
-    try:
-        import usb.core
-    except ImportError:
-        yield "unsupported", None
-        return
-    dev, last = None, 0
+    last = 0
     while not stopping.is_set():
         problem, reply = None, None
         try:
-            dev = dev or usb.core.find(idVendor=0xFEED, idProduct=0x0113)
-            if dev:
-                reply = list(dev.ctrl_transfer(0xC0, 0x01, 0, 0, 6, timeout=500))
-            else:
-                problem = "unplugged"
-        except usb.core.NoBackendError:
-            yield "unsupported", None
-            return
-        except usb.core.USBError as e:
-            # 13: no permission, 32: the request was refused, so older firmware; else it was unplugged
-            problem, dev = {13: "denied", 32: "old firmware"}.get(e.errno, "unplugged"), None
+            reply = list(keypad_keymap.keypad_request(0x01))
+        except keypad_keymap.KeypadError as e:
+            problem = e.problem
+            if problem == "unsupported":
+                yield problem, None
+                return
         if (problem, reply) != last:
             last = (problem, reply)
             yield last
@@ -399,11 +419,12 @@ def live_states():
 # --------------------------------------------------------------------------- web server
 
 class Editor:
-    def __init__(self, keymap, builder_pref, apps=None):
-        """apps: util/linux/orbweaver_apps.py, from the desktop app. Application
-        maps can run commands, so then every request needs the token, which only
-        the app's own window gets."""
+    def __init__(self, keymap, builder_pref, apps=None, private=False):
+        """apps: util/linux/orbweaver_apps.py, for its maps. private: every
+        request needs the token, which only the desktop app's window gets
+        (application maps can run commands)."""
         self.apps = apps
+        self.private = private or bool(apps)
         self.keymap = keymap
         self.builder_pref = builder_pref
         self.token = secrets.token_urlsafe(24)
@@ -445,7 +466,7 @@ def make_handler(ed):
             if not self._host_ok():
                 return self._send(403, {"error": "bad host"})
             path, _, query = self.path.partition("?")
-            if ed.apps and not secrets.compare_digest(parse_qs(query).get("t", [""])[0].encode(), ed.token.encode()):
+            if ed.private and not secrets.compare_digest(parse_qs(query).get("t", [""])[0].encode(), ed.token.encode()):
                 return self._send(403, {"error": "forbidden"})
             if path == "/":
                 page = PAGE.replace("__TOKEN__", ed.token).replace("__KEYMAP__", ed.keymap)

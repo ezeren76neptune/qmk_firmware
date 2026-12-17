@@ -34,6 +34,7 @@ import argparse
 import hashlib
 import struct
 import sys
+import threading
 import time
 
 VID, PID = 0x1532, 0x110D
@@ -96,49 +97,7 @@ class WinUsbDevice:
     @staticmethod
     def find():
         """Device paths of present devices with Razer's bootloader interface GUID."""
-        import ctypes
-        import uuid
-        from ctypes import wintypes
-
-        class GUID(ctypes.Structure):
-            _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD),
-                        ("Data4", ctypes.c_ubyte * 8)]
-
-        class InterfaceData(ctypes.Structure):
-            _fields_ = [("cbSize", wintypes.DWORD), ("InterfaceClassGuid", GUID), ("Flags", wintypes.DWORD),
-                        ("Reserved", ctypes.c_void_p)]
-
-        u = uuid.UUID(DEVICE_INTERFACE_GUID)
-        guid = GUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
-        sa = ctypes.WinDLL("setupapi", use_last_error=True)
-        sa.SetupDiGetClassDevsW.restype = ctypes.c_void_p
-        sa.SetupDiGetClassDevsW.argtypes = [ctypes.POINTER(GUID), wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
-        sa.SetupDiEnumDeviceInterfaces.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(GUID),
-                                                   wintypes.DWORD, ctypes.POINTER(InterfaceData)]
-        sa.SetupDiGetDeviceInterfaceDetailW.argtypes = [ctypes.c_void_p, ctypes.POINTER(InterfaceData), ctypes.c_void_p,
-                                                        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
-        sa.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
-        hdev = sa.SetupDiGetClassDevsW(ctypes.byref(guid), None, None, 0x02 | 0x10)  # DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
-        if hdev in (None, ctypes.c_void_p(-1).value):
-            return []
-        paths = []
-        try:
-            i = 0
-            while True:
-                ifd = InterfaceData()
-                ifd.cbSize = ctypes.sizeof(InterfaceData)
-                if not sa.SetupDiEnumDeviceInterfaces(hdev, None, ctypes.byref(guid), i, ctypes.byref(ifd)):
-                    break
-                need = wintypes.DWORD()
-                sa.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(ifd), None, 0, ctypes.byref(need), None)
-                buf = ctypes.create_string_buffer(need.value)
-                struct.pack_into("<I", buf, 0, 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6)
-                if sa.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(ifd), buf, need, None, None):
-                    paths.append(ctypes.wstring_at(ctypes.addressof(buf) + 4))
-                i += 1
-        finally:
-            sa.SetupDiDestroyDeviceInfoList(hdev)
-        return paths
+        return windows_device_paths(DEVICE_INTERFACE_GUID)
 
     def _xfer(self, rtype, req, value, data, length):
         ct = self.ct
@@ -158,6 +117,53 @@ class WinUsbDevice:
     def close(self):
         self.winusb.WinUsb_Free(self.h)
         self.k32.CloseHandle(self.file)
+
+
+def windows_device_paths(interface_guid):
+    """Paths of the present devices with this interface GUID."""
+    import ctypes
+    import uuid
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8)]
+
+    class InterfaceData(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("InterfaceClassGuid", GUID), ("Flags", wintypes.DWORD),
+                    ("Reserved", ctypes.c_void_p)]
+
+    u = uuid.UUID(interface_guid)
+    guid = GUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+    sa = ctypes.WinDLL("setupapi", use_last_error=True)
+    sa.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    sa.SetupDiGetClassDevsW.argtypes = [ctypes.POINTER(GUID), wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
+    sa.SetupDiEnumDeviceInterfaces.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(GUID),
+                                               wintypes.DWORD, ctypes.POINTER(InterfaceData)]
+    sa.SetupDiGetDeviceInterfaceDetailW.argtypes = [ctypes.c_void_p, ctypes.POINTER(InterfaceData), ctypes.c_void_p,
+                                                    wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    sa.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    hdev = sa.SetupDiGetClassDevsW(ctypes.byref(guid), None, None, 0x02 | 0x10)  # DIGCF_PRESENT | DIGCF_DEVICEINTERFACE
+    if hdev in (None, ctypes.c_void_p(-1).value):
+        return []
+    paths = []
+    try:
+        i = 0
+        while True:
+            ifd = InterfaceData()
+            ifd.cbSize = ctypes.sizeof(InterfaceData)
+            if not sa.SetupDiEnumDeviceInterfaces(hdev, None, ctypes.byref(guid), i, ctypes.byref(ifd)):
+                break
+            need = wintypes.DWORD()
+            sa.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(ifd), None, 0, ctypes.byref(need), None)
+            buf = ctypes.create_string_buffer(need.value)
+            struct.pack_into("<I", buf, 0, 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6)
+            if sa.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(ifd), buf, need, None, None):
+                paths.append(ctypes.wstring_at(ctypes.addressof(buf) + 4))
+            i += 1
+    finally:
+        sa.SetupDiDestroyDeviceInfoList(hdev)
+    return paths
 
 
 class PyUsbDevice:
@@ -217,29 +223,108 @@ def bootloader_present():
     return bool(PyUsbDevice.find())
 
 
+# --------------------------------------------------------------------------- the running keypad
+
+HID_GUID = "{4D1E55B2-F16F-11CF-88CB-001111000030}"  # GUID_DEVINTERFACE_HID
+FEATURE_ID, FEATURE_BYTES = 0x70, 32  # KEYBOARD_FEATURE_REPORT_ID and _SIZE + 1, stock/config.h
+REPLY_MAX = FEATURE_BYTES - 2 if sys.platform == "win32" else 512  # the most one reply can carry
+
+
+class KeypadError(Exception):
+    """problem: "unplugged", "old firmware", "denied" or "unsupported"."""
+
+    def __init__(self, problem):
+        super().__init__(problem)
+        self.problem = problem
+
+
+_keypad = None  # the open device, kept between requests
+_keypad_lock = threading.Lock()  # a feature report request is two transfers
+
+
+def keypad_request(request, value=0):
+    """Send a request (stock.c) to the keypad running QMK; its reply. On Windows
+    it goes through a feature report, which carries 30 bytes of it at most."""
+    with _keypad_lock:
+        return _keypad_request(request, value)
+
+
+def _keypad_request(request, value):
+    global _keypad
+    try:
+        if sys.platform == "win32":
+            _keypad = _keypad or _open_feature()
+            return _keypad(request, value)
+        import usb.core
+        _keypad = _keypad or usb.core.find(idVendor=0xFEED, idProduct=0x0113)
+        if _keypad is None:
+            raise KeypadError("unplugged")
+        return bytes(_keypad.ctrl_transfer(IN, request, value & 0xFFFF, value >> 16, 512, timeout=1000))
+    except ImportError:
+        raise KeypadError("unsupported")
+    except ValueError:  # pyusb's NoBackendError
+        raise KeypadError("unsupported")
+    except OSError as e:  # pyusb's USBError, and Windows errors
+        _keypad = None
+        raise KeypadError({13: "denied", 32: "old firmware"}.get(getattr(e, "errno", None), "unplugged"))
+    except KeypadError:
+        _keypad = None
+        raise
+
+
+def _open_feature():
+    """Windows: a function that does one request through the keypad's feature report."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    hid = ctypes.WinDLL("hid", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    for f in (hid.HidD_SetFeature, hid.HidD_GetFeature):
+        f.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.ULONG]
+        f.restype = wintypes.BOOL
+    buf = ctypes.create_string_buffer(FEATURE_BYTES)
+    paths = [p for p in windows_device_paths(HID_GUID) if "vid_feed&pid_0113" in p.lower()]
+    for path in paths:
+        h = k32.CreateFileW(path, 0xC0000000, 3, None, 3, 0, None)  # read/write, shared, OPEN_EXISTING
+        if h in (None, wintypes.HANDLE(-1).value):
+            continue  # the keyboard's own collections: Windows keeps those
+        buf.raw = bytes([FEATURE_ID]) + bytes(FEATURE_BYTES - 1)
+        if hid.HidD_GetFeature(h, buf, FEATURE_BYTES):
+            def ask(request, value):
+                buf.raw = struct.pack("<BBI", FEATURE_ID, request, value).ljust(FEATURE_BYTES, b"\0")
+                if not hid.HidD_SetFeature(h, buf, FEATURE_BYTES):
+                    raise OSError(ctypes.get_last_error(), "the keypad did not take the request")
+                buf.raw = bytes([FEATURE_ID]) + bytes(FEATURE_BYTES - 1)
+                if not hid.HidD_GetFeature(h, buf, FEATURE_BYTES):
+                    raise OSError(ctypes.get_last_error(), "the keypad did not answer")
+                return buf.raw[2:2 + buf.raw[1]]
+            return ask
+        k32.CloseHandle(h)
+    raise KeypadError("old firmware" if paths else "unplugged")
+
+
 def ask_for_bootloader():
     """Tell a keypad that is running QMK to start its bootloader. True if one was asked."""
-    if sys.platform == "win32":  # the keyboard driver does not pass vendor requests on
-        return False
-    import usb.core
-    dev = usb.core.find(idVendor=0xFEED, idProduct=0x0113)
-    if dev is None:
+    try:
+        keypad_request(0x01)  # is there one to ask?
+    except KeypadError:
         return False
     try:
-        dev.ctrl_transfer(IN, 0x03, VID, PID, 6, timeout=500)
-    except usb.core.USBError as e:
-        if e.errno in (13, 32):  # no permission, or firmware from before this request
-            return False
-        # else it was already restarting when it should have answered
+        keypad_request(0x03, PID << 16 | VID)
+    except KeypadError as e:
+        return e.problem != "old firmware"  # else it restarted before it could answer
     return True
 
 
-def open_bootloader(wait_s, ask=True):
+def open_bootloader(wait_s, ask=True, log=print, stop=lambda: False):
     if ask and not bootloader_present() and ask_for_bootloader():
-        print("asked the keypad to start its bootloader", flush=True)
+        log("asked the keypad to start its bootloader")
     deadline = time.time() + wait_s
     told = False
-    while True:
+    while not stop():
         if sys.platform == "win32":
             paths = WinUsbDevice.find()
             if paths:
@@ -255,10 +340,10 @@ def open_bootloader(wait_s, ask=True):
             raise FlashError("Razer bootloader (1532:110D) not found. Press FN + key 05, or hold key 01 while "
                              "plugging the keypad in. " + hint)
         if not told:
-            print(f"waiting up to {wait_s} s for the Razer bootloader (FN + key 05, or hold key 01 while plugging in) ...",
-                  flush=True)
+            log(f"waiting up to {wait_s} s for the Razer bootloader (FN + key 05, or hold key 01 while plugging in) ...")
             told = True
         time.sleep(0.5)
+    raise FlashError("cancelled")
 
 
 # --------------------------------------------------------------------------- protocol
@@ -319,6 +404,31 @@ def flash(dev, app, log=print, reset=True):
         log("marker written, keypad restarting into QMK")
 
 
+def flash_file(app, log=print, wait=60, reset=True, stop=lambda: False):
+    """Write a firmware (bytes of a .bin linked at 0x1000) through the bootloader.
+    log takes print's end= too: progress lines end with end=""."""
+    check_app(app)
+    log(f"{len(app)} bytes, sha256 {hashlib.sha256(app).hexdigest()}")
+    dev = open_bootloader(wait, log=log, stop=stop)
+    try:
+        log("Razer bootloader found")
+        flash(dev, app, log=log, reset=reset)
+    finally:
+        dev.close()
+    if reset:
+        # QMK's bootloader key uses the flash marker, which the update clears.
+        # A keypad sent here with Razer's RAM request word (0xAAAAAAAA at
+        # 0x10000FF8, e.g. by an older build) comes back to the bootloader
+        # until it loses power.
+        time.sleep(3)
+        try:
+            back = bootloader_present()
+        except FlashError:
+            back = False
+        if back:
+            log("note: the keypad came back as the bootloader; unplug it and plug it back in to start QMK")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -348,31 +458,11 @@ def main(argv=None):
     if not args.image:
         ap.error("give the firmware image, or --exit")
 
-    app = open(args.image, "rb").read()
     try:
-        check_app(app)
-        print(f"{args.image}: {len(app)} bytes, sha256 {hashlib.sha256(app).hexdigest()}")
-        dev = open_bootloader(args.wait)
-        try:
-            print("Razer bootloader found")
-            flash(dev, app, log=lambda *a, **k: print(*a, **k, flush=True), reset=not args.no_reset)
-        finally:
-            dev.close()
+        flash_file(open(args.image, "rb").read(), lambda *a, **k: print(*a, **k, flush=True), args.wait, not args.no_reset)
     except FlashError as e:
         print(f"error: {e}")
         return 1
-    if not args.no_reset:
-        # QMK's bootloader key uses the flash marker, which the update clears.
-        # A keypad sent here with Razer's RAM request word (0xAAAAAAAA at
-        # 0x10000FF8, e.g. by an older build) comes back to the bootloader
-        # until it loses power.
-        time.sleep(3)
-        try:
-            back = bootloader_present()
-        except FlashError:
-            back = False
-        if back:
-            print("note: the keypad came back as the bootloader; unplug it and plug it back in to start QMK")
     print("done")
     return 0
 

@@ -22,16 +22,27 @@ for data in (b"\xFF" * 0x1000, image(raw)[:-80]):  # not this firmware; no end o
     except reader.FlashError:
         pass
 
-# the same layers at the fixed place, with the rest of it blank
-keymap = reader.KEYMAP_MARK + b"".join(struct.pack("<30H", *layer) for layer in raw)
-fixed = (b"\x5A" * (reader.KEYMAP_AT - reader.APP_BASE) + keymap).ljust(reader.APP_END - reader.APP_BASE, b"\xFF")
-assert reader.read_layers(reader.FileFlash(fixed), log=lambda m: None) == raw
-full = fixed[:-len(keymap.ljust(424))] + reader.KEYMAP_MARK + b"\x04\x00" * 210
-assert len(full) == 0x4000 and len(reader.read_layers(reader.FileFlash(full), log=lambda m: None)) == 7
+# the same layers at the fixed place, the layers after them all KC_TRNS
+keymap = reader.KEYMAP_MARK + b"".join(struct.pack("<30H", *layer) for layer in raw) + b"\x01\x00" * (210 - 30 * len(raw))
+fixed = b"\x5A" * (reader.KEYMAP_AT - reader.APP_BASE) + keymap
+assert len(fixed) == 0x4000 and reader.read_layers(reader.FileFlash(fixed), log=lambda m: None) == raw
+full = fixed[:-420] + b"\x04\x00" * 210
+assert len(reader.read_layers(reader.FileFlash(full), log=lambda m: None)) == 7
+
+# a keymap written into a firmware in place of the built-in one
+patched = reader.firmware_with_layers(fixed, editor.DEFAULT_LAYERS)
+assert len(patched) == len(fixed) and patched[:reader.KEYMAP_AT - reader.APP_BASE + 4] == fixed[:reader.KEYMAP_AT - reader.APP_BASE + 4]
+assert reader.to_layout(reader.read_layers(reader.FileFlash(patched), log=lambda m: None)) == editor.DEFAULT_LAYERS
+try:
+    reader.firmware_with_layers(b"\xFF" * 0x4000, editor.DEFAULT_LAYERS)
+    raise SystemExit("a firmware without the fixed keymap place should be refused")
+except ValueError:
+    pass
 
 # what the keypad answers: a saved keymap (512 bytes, with its number of layers) or the built-in one
-saved = struct.pack("<90H", *[k for layer in raw for k in layer]).ljust(420, b"\x01") + struct.pack("<I", 3)
+saved = struct.pack("<90H", *[k for layer in raw for k in layer]) + b"\x01\x00" * 120 + struct.pack("<I", 3)
 assert reader._unpack(saved.ljust(512, b"\xFF")) == raw and reader._unpack(saved[:180]) == raw
+assert reader._unpack(saved[:420]) == raw  # the built-in keymap: 7 layers, the last all KC_TRNS
 
 names = reader.keycode_names()
 for value, name in {0x0001: "KC_TRNS", 0x0048: "KC_PAUS", 0x7C00: "QK_BOOT", 0x0306: "LCTL(LSFT(KC_C))", 0x1106: "RCTL(KC_C)",

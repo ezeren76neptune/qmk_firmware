@@ -5,9 +5,10 @@
  *   flash  : 0x00001000, 16 KiB. The bootloader only erases and writes
  *            0x1000-0x4FFF; 0x5000-0x5FFF holds Razer's settings and, at
  *            0x5FFC, the "application valid" marker (0x12305670).
- *            Its last 424 bytes are the keymap: "KMAP", then room for 7
- *            layers, which is what the keymap LEDs can show. At a fixed place,
- *            util/razer_orbweaver_keymap.py can find it through the bootloader.
+ *            Its last 424 bytes are the keymap: "KMAP", then 7 layers, which
+ *            is what the keymap LEDs can show; those the keymap leaves out are
+ *            KC_TRNS. At a fixed place, util/razer_orbweaver_keymap.py can find
+ *            it through the bootloader, and write another into a built firmware.
  *   SRAM0  : 0x100000C8 .. top - 32.
  *            - 0x10000000-0x100000C7: the bootloader copies the first 0xC4
  *              bytes of the application (its vector table) here, and the
@@ -71,7 +72,7 @@ SECTIONS
     .keymaps : {
         LONG(0x50414D4B)
         KEEP(*(.rodata.keymaps))
-        FILL(0xFFFF)
+        FILL(0x0100) /* bytes 01 00: KC_TRNS, little-endian */
         . = 424;
     } > flash1
 }
