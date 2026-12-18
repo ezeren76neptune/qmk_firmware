@@ -90,7 +90,7 @@ Flash layout (24 KiB):
 | Range | Contents |
 |---|---|
 | `0x0000-0x0FFF` | Razer's bootloader (USB `1532:110D`), from the stock flash, with the factory serial number. Patched so that key 01 held while plugging in enters it |
-| `0x1000-0x4FFF` | QMK, linked at 0x1000. The bootloader can only erase and write this range, so QMK must fit in 16 KiB. The last 424 bytes are the keymap it was built with, with room for the 7 layers the keymap LEDs can show; about 140 bytes are free |
+| `0x1000-0x4FFF` | QMK, linked at 0x1000. The bootloader can only erase and write this range, so QMK must fit in 16 KiB. The last 424 bytes are the keymap it was built with: always 7 layers, the 7 the keymap LEDs can show, those it leaves out all KC_TRNS; about 56 bytes are free |
 | `0x5000-0x5FFF` | Seven slots for keymaps saved from the computer, each with QMK's settings (Razer's own settings were here), and, at `0x5FFC`, the bootloader's marker: `0x12345678` = update in progress (stay in the bootloader), `0x12305670` = done |
 
 The controller board, as photographed:
@@ -123,21 +123,44 @@ D-pad on the fifth column). Razer's LED ids match OpenRazer's: backlight
 
 #### Editing the keymap
 
-    python3 util/razer_orbweaver_editor.py      # Linux / macOS
-    py util\razer_orbweaver_editor.py           # Windows
+The easiest way is the desktop app, the same on Linux and Windows. It comes
+ready to run, with no Python, Docker or QMK source needed, from the
+[releases](https://github.com/ezeren76neptune/razer-orbweaver-qmk/releases)
+of the write-up repository:
+
+* **Windows:** unzip `OrbweaverKeymap-windows-*.zip` and start
+  `OrbweaverKeymap.exe`.
+* **Linux:** unpack `OrbweaverKeymap-linux-*.tar.gz` and run `./install.sh` in
+  it, once: it adds the app to the application menu and, with `sudo`, the udev
+  rules.
+
+The app has the firmware with it (built from the `default` keymap) and writes
+your keymap into that instead of building: the result is the same, byte for
+byte. Only a keycode that needs the compiler needs the source. It keeps your
+keymap in `%APPDATA%\orbweaver-keymap` or `~/.config/orbweaver-keymap`.
+`util/razer_orbweaver_package.py` makes these downloads, on each system, and
+`.github/workflows/orbweaver_app.yml` does that on GitHub and checks that the
+two carry the same firmware and code.
+
+From this repository the same editor runs as:
+
+    python3 util/razer_orbweaver_app.py         # the desktop app (PySide6)
+    python3 util/razer_orbweaver_editor.py      # in the browser, Linux / macOS
+    py util\razer_orbweaver_editor.py           # in the browser, Windows
 
 (run from the top of this repository) opens a page in the browser that shows the keypad. **Read from keypad** loads
 the keymap that is on it. Click a key, pick its
 keycode (letters, symbols, modifiers, F-keys, media, backlight, layer keys,
 tap/hold keys, or any QMK keycode typed in), or tick the box above the picker
 and press the key or combination on another keyboard, then **Send to keypad**. On Linux that takes a moment and
-needs no build (see "Saving a keymap" below). Elsewhere, with older firmware on the keypad, or for a
+needs no build (see "Saving a keymap" below). With older firmware on the keypad, or for a
 keycode that only the compiler understands, it builds and flashes the firmware instead. It saves
 `keyboards/razer/orbweaver/stock/keymaps/mine/keymap.json` (the keymap.json
 format QMK Configurator uses; `--keymap NAME` picks another folder), builds
 it, puts the keypad in its bootloader and writes it over USB; where the
-computer cannot do that (Windows, or older firmware on the keypad) the page
-says which keys to press. The page only answers
+computer cannot do that (older firmware on the keypad) the page says which
+keys to press. Flashing on Windows needs a WinUSB driver for the bootloader
+(see "Updating over USB"). The page only answers
 on 127.0.0.1 and every change needs a per-launch token, so other websites
 cannot start a build or a flash.
 
@@ -171,20 +194,27 @@ the current user, starts the service for application maps (see below) and, with
 (`util/udev/50-razer-orbweaver.rules`). The app runs from this
 repository. Without the app, reading and flashing on Linux still need pyusb
 and that rule; the rule's header says how to install it by hand. Tested on
-Fedora 44 (KDE, Wayland) with Docker: reading, building and flashing.
+Fedora 44 (KDE, Wayland) with Docker: reading, building and flashing. The
+downloaded apps were tested on Fedora 44 and on Windows 11 (in a VM, with the
+keypad passed through): reading, sending, live view and the built-in firmware.
 
 #### Live view
 
-On Linux the editor shows the keys you hold and follows the layer the keypad is
-on. The firmware answers vendor request `0x01` on endpoint 0 (`stock.c`) with 6
-bytes: the active layers as a bit mask, then the held keys of each matrix row.
-Raw HID, the usual way, needs more RAM than this chip has left. The udev rule
+The editor shows the keys you hold and follows the layer the keypad is on. The
+firmware answers vendor request `0x01` on endpoint 0 (`stock.c`) with 6 bytes:
+the active layers as a bit mask, then the held keys of each matrix row. Raw
+HID, the usual way, needs more RAM than this chip has left.
+
+Windows passes no vendor requests to a keyboard, so every request also goes
+through a feature report (ID `0x70`, 31 bytes) in a vendor collection of its
+own, which programs may use: a SET with the request and its 32-bit argument,
+then a GET for the reply, its length first. The tools use that on Windows and
+the vendor requests elsewhere, and the firmware answers both the same way. The udev rule
 gives you access to that request, so any program you run could see this
 keypad's keys too, or start its bootloader and flash it; leave out its second
 rule if you do not want that, which turns off the live view, the application
 maps and starting the bootloader from the computer.
-Firmware built before this was added needs one flash first. Not on Windows:
-its keyboard driver does not pass vendor requests on.
+Firmware built before this was added needs one flash first.
 
 #### Application maps
 
@@ -215,8 +245,8 @@ front, the service does not talk to the keypad at all.
     python3 util/razer_orbweaver_keymap.py --send keymap.json
     python3 util/razer_orbweaver_keymap.py [-o keymap.json]
 
-or **Send to keypad** and **Read from keypad** in the editor (Linux). The
-running firmware does both through vendor requests (`0x04` and `0x80`-`0xFF`,
+or **Send to keypad** and **Read from keypad** in the editor. The
+running firmware does both through requests (`0x04` and `0x80`-`0xFF`,
 `stock.c`), without a build or the bootloader. A saved keymap goes to the next
 of seven slots in the last flash sector, and the last slot with a correct
 checksum is used, so one that was cut short is ignored. This chip can only
@@ -233,7 +263,8 @@ Firmware from before this can still be read, through the bootloader. That
 cannot send flash contents, but it can compare them with data it is sent, so
 the tool finds each byte of the keymap by asking, in about 10 seconds, and
 then restarts the keypad. `--bin FILE` reads the keymap out of a built
-firmware file instead. All of this is tested on Linux only.
+firmware file instead. Tested on Linux, and on Windows except through the
+bootloader.
 
 Wear: NXP rates this flash for at least 10,000 erase cycles (typically
 100,000; LPC11U1x data sheet, Table 10). An update erases each sector once

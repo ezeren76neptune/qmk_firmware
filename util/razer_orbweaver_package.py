@@ -51,6 +51,10 @@ def main(firmware):
     if firmware.name != "razer_orbweaver_stock_default.bin":  # the name the app looks for
         (app / "_internal/firmware" / firmware.name).rename(app / "_internal/firmware/razer_orbweaver_stock_default.bin")
     if linux:
+        # PyInstaller takes these from the build machine (Ubuntu 22.04). The system's
+        # own are newer and match its graphics drivers; these made OpenGL fail on Fedora.
+        for lib in ("libstdc++.so.6", "libgcc_s.so.1", "libgbm.so.1"):
+            (app / "_internal" / lib).unlink(missing_ok=True)
         shutil.copy(REPO / "util/linux/install.sh", app)
         shutil.copy(REPO / "util/udev/50-razer-orbweaver.rules", app)
 
