@@ -4,6 +4,10 @@
 #   sudo cp util/udev/50-razer-orbweaver.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules && sudo udevadm trigger
 #
+# The keypad with Razer's own firmware, 1532:0113: lets util/razer_orbweaver_stock.py
+# send it to its bootloader, to back that firmware up or put QMK on.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1532", ATTR{idProduct}=="0113", TAG+="uaccess"
+
 # Razer Bootloader, 1532:110D
 SUBSYSTEMS=="usb", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="110d", TAG+="uaccess", MODE="0660", GROUP="plugdev"
 

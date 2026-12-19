@@ -272,7 +272,48 @@ and typing never writes to flash, so that is 10,000 updates. The sector for
 saved keymaps is erased once per seven saves, and whenever QMK starts the
 bootloader.
 
-#### Updating over USB (after the one-time setup below)
+#### From Razer's firmware to QMK and back, over USB
+
+No opening of the keypad is needed, and no serial adapter:
+
+    python3 util/razer_orbweaver_stock.py install razer_orbweaver_stock_default.bin
+    python3 util/razer_orbweaver_stock.py restore razer_orbweaver_OEM_firmware.bin
+    python3 util/razer_orbweaver_stock.py backup razer_orbweaver_OEM_firmware.bin
+
+`install` first copies Razer's firmware off the keypad, if it still has it, then
+puts QMK on. The desktop app does the same when it flashes a keypad that has
+Razer's firmware (keeping the copy in its settings folder), and **More → Put
+Razer's firmware back** undoes it. How it works, read out of Razer's v1.01
+code:
+
+* Razer's firmware goes to its bootloader on the command Synapse used for
+  updates: "set device mode" (class `0x00`, id `0x04`) to mode 1, a 90-byte
+  feature report to interface 2. On Windows that interface is a mouse, which
+  Windows keeps to itself, but the report still goes through a handle opened
+  without access. The udev rule covers `1532:0113` for this.
+* The bootloader cannot send flash contents, but its compare request finds
+  each byte of the firmware by asking: about 5 minutes for v1.01's 12 KiB. A
+  quick pass, then every 64-byte block compared with full care, and read again
+  carefully if it differs. Its address check (`0x0814`) lets compare, erase and
+  write reach `0x1000-0x4FFF` only. That is all of Razer's firmware; the
+  bootloader below it can neither be read nor changed over USB, so it never
+  needs a copy.
+* Razer's settings at `0x5000` are out of reach too, and QMK erases them.
+  Razer's firmware checks them at start (`0x11B4`) and takes its factory
+  defaults when they are blank, so only Synapse profiles are lost.
+* Razer's way into the bootloader leaves a word in RAM that keeps it there
+  until power is lost. Entering it also erases Razer's settings, and with them
+  blank the bootloader clears that word on its first erase, so after an
+  install QMK starts by itself. After a backup on its own, unplug the keypad
+  once.
+
+Tested on this keypad (2026-12-18): Razer's firmware put back over USB; a USB
+backup byte for byte the same as the serial-port backup's firmware part;
+QMK put on again, from Linux, and Razer's command sent from Windows 11 as well.
+
+The copy is Razer's code: keep it for yourself.
+
+#### Updating over USB
 
 1. On Linux, skip this step: the tools start the bootloader themselves, with
    vendor request `0x03` (`stock.c`). Otherwise, or when the firmware on the
@@ -293,10 +334,15 @@ The bootloader key in QMK erases sector 5 and writes the "update in progress"
 marker, so an interrupted update comes back to the bootloader by itself. If a
 build does not start at all, hold key 01 while plugging in.
 
-#### One-time setup over the UART ISP pads
+#### Over the UART ISP pads (not needed any more)
 
-The LPC11U13 boot ROM only does UART ISP (no USB), so the first install needs
-a 3.3 V USB-serial adapter (CP2102, CH340, FT232 set to 3.3 V).
+This is how the first keypad was done, before the USB route above was found,
+and it is the way back if Razer's bootloader itself were ever damaged: the
+LPC11U13 boot ROM only does UART ISP (no USB), which needs the keypad opened
+and a 3.3 V USB-serial adapter (CP2102, CH340, FT232 set to 3.3 V). It also
+reads the bootloader and Razer's settings, which USB cannot, and patches the
+bootloader so that key 01 held at plug-in enters it; Razer's own bootloader
+uses thumb Space + Alt held at plug-in instead.
 
 1. Wire adapter GND to `GND`, adapter TX to `RXD`, adapter RX to `TXD`.
 2. Enter ISP: power the board from 3.3 V on `VCC3_3` with USB unplugged, hold

@@ -38,6 +38,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 import razer_orbweaver_keymap as keypad_keymap
+import razer_orbweaver_stock as razer_stock
 
 REPO = Path(__file__).resolve().parents[1]
 KEYBOARD = "razer/orbweaver/stock"
@@ -45,10 +46,12 @@ KB_DIR = REPO / "keyboards" / "razer" / "orbweaver" / "stock"
 # The packaged app has no QMK tree to build in: it keeps keymaps per user and
 # writes them into the firmware it comes with (razer_orbweaver_keymap.firmware_with_layers).
 PACKAGED = hasattr(sys, "_MEIPASS")
+USER_DIR = Path(os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "orbweaver-keymap"
+# Razer's firmware, saved before QMK goes on a keypad that still has it: per user, never in a repository
+OEM_BACKUP = USER_DIR / "razer_orbweaver_OEM_firmware.bin"
 if PACKAGED:
     KB_DIR = Path(sys._MEIPASS) / "keyboards" / "razer" / "orbweaver" / "stock"
     PREBUILT = Path(sys._MEIPASS) / "firmware" / "razer_orbweaver_stock_default.bin"
-    USER_DIR = Path(os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "orbweaver-keymap"
 IMAGE = "ghcr.io/qmk/qmk_cli"
 VOLUME = "qmk_orbweaver"  # Windows: building in a Docker volume is far faster than a bind mount
 MAX_LAYERS = keypad_keymap.SAVED_LAYERS  # the most the keypad's three LEDs can show
@@ -346,8 +349,19 @@ def run_job(job, keymap, builder_pref, flash):
             job.state = "done"
             job.step = "built"
             return
-        job.step = "waiting for the bootloader"
-        keypad_keymap.usbflash.flash_file(fw.read_bytes(), job_logger(job), 300, stop=lambda: job.cancelled)
+        log = job_logger(job)
+        if razer_stock.razer_present():  # Razer's firmware is on it: keep a copy, then put QMK on
+            job.step = "backing up Razer's firmware"
+            OEM_BACKUP.parent.mkdir(parents=True, exist_ok=True)
+            dev = razer_stock.backup(OEM_BACKUP, log) if not OEM_BACKUP.exists() else razer_stock.to_bootloader(log)
+            job.step = "flashing"
+            try:
+                keypad_keymap.usbflash.flash(dev, fw.read_bytes(), log=log)
+            finally:
+                dev.close()
+        else:
+            job.step = "waiting for the bootloader"
+            keypad_keymap.usbflash.flash_file(fw.read_bytes(), log, 300, stop=lambda: job.cancelled)
         job.log("done")
         job.state = "done"
         job.step = "flashed"
@@ -357,6 +371,25 @@ def run_job(job, keymap, builder_pref, flash):
         job.step = "flash failed"
     except Exception as e:  # report anything unexpected in the page instead of dying silently
         job.log(f"error: {e!r}")
+        job.state = "failed"
+
+
+def run_restore_job(job):
+    """Razer's firmware back on, from the copy run_job kept."""
+    try:
+        image = razer_stock.oem_firmware(OEM_BACKUP.read_bytes())
+        job.step = "waiting for the bootloader"
+        dev = razer_stock.to_bootloader(job_logger(job), 300)
+        try:
+            job.step = "flashing"
+            keypad_keymap.usbflash.flash(dev, image, log=job_logger(job))
+        finally:
+            dev.close()
+        job.log("done")
+        job.state = "done"
+        job.step = "restored"
+    except (keypad_keymap.FlashError, OSError) as e:
+        job.log(f"error: {e}")
         job.state = "failed"
 
 
@@ -376,6 +409,11 @@ def run_read_job(job, nkeys):
 
 def keypad_status():
     """'qmk' | 'bootloader' | 'none', or None where there is no sysfs to ask."""
+    try:
+        if razer_stock.razer_present():
+            return "razer"
+    except Exception:
+        pass  # no pyusb here: then not that either
     usb = Path("/sys/bus/usb/devices")
     if not usb.is_dir():  # Windows: ask the keypad itself
         try:
@@ -554,6 +592,14 @@ def make_handler(ed):
                     return self._send(502, {"error": str(e)})
                 except ValueError as e:
                     return self._send(200, {"sent": False, "why": str(e)})
+            if path == "/api/restore":
+                if ed.job.state == "running":
+                    return self._send(409, {"error": "a build is already running"})
+                if not OEM_BACKUP.exists():
+                    return self._send(400, {"error": "There is no copy of Razer's firmware on this computer. "
+                                                     "It is kept when the app first puts QMK on a keypad."})
+                ed.start(run_restore_job)
+                return self._send(200, {"started": True})
             if path == "/api/read":
                 if ed.job.state == "running":
                     return self._send(409, {"error": "a build is already running"})
@@ -744,6 +790,7 @@ footer { border-top:1px solid var(--edge); background:var(--panel); }
       <button id="import">Import a keymap.json</button>
       <button id="export">Export a keymap.json</button>
       <button id="flash">Build and flash the firmware</button>
+      <button id="restore">Put Razer's firmware back</button>
       <button id="build">Build without flashing</button>
     </div></details>
     <input type="file" id="file" accept=".json,application/json" hidden>
@@ -1150,6 +1197,8 @@ function poll(kind) {
     if (!asked && j.lines.some(l => l.startsWith("asked the keypad"))) asked = performance.now();
     if (j.lines.some(l => l.startsWith("waiting up to"))) missing = true;
     if (j.state === "running") {
+      if (j.step === "backing up Razer's firmware") return say("Keeping a copy of Razer's firmware first, so it can go back on later. This takes about 5 minutes; leave the keypad plugged in.");
+      if (j.step === "flashing") return say("Flashing. Leave the keypad plugged in.");
       if (j.step !== "waiting for the bootloader") return say(buildNote + "Building the firmware. This takes about half a minute.");
       const waiting = !found && (!missing || asked && performance.now() - asked < 8000);  // it takes about a second
       setPress(found || waiting ? [] : [0]);
@@ -1160,7 +1209,7 @@ function poll(kind) {
     }
     clearInterval(polling); polling = null; busy(false); setPress([]);
     if (j.state === "done" && kind === "read") showRead(j.layers);
-    else if (j.state === "done") say(kind === "flash" ? "Flashed. The keypad is restarting with this keymap." : "Built. The firmware is ready to flash.");
+    else if (j.state === "done") say(kind === "restore" ? "Razer's firmware is back, with its factory settings." : kind === "flash" ? "Flashed. The keypad is restarting with this keymap." : "Built. The firmware is ready to flash.");
     else if (cancelled) say("Cancelled.");
     else { const why = log.textContent.match(/^error: (.*)$/m); say(why ? why[1] : kind === "read" ? "The keymap could not be read. The log says why." : "That did not work. The log says why.", true); showLog(true); }
   }).catch(e => { clearInterval(polling); polling = null; busy(false); setPress([]); say("Lost contact with the editor program: " + e.message, true); });
@@ -1187,7 +1236,7 @@ function start(kind) {
   $("more").open = false; $("log").textContent = ""; logNext = 0; found = missing = cancelled = false; asked = 0; busy(true);
   const r = bootRoute(); route = r && "if this keymap is already on it, " + r;
   say(kind === "read" ? "Looking for the keypad." : "Saving and building.");
-  (kind === "read" ? api("/api/read", {}) : api("/api/build", { layers, flash: kind === "flash" }))
+  (kind === "read" ? api("/api/read", {}) : kind === "restore" ? api("/api/restore", {}) : api("/api/build", { layers, flash: kind === "flash" }))
     .then(r => {
       if (r.layers) { busy(false); return showRead(r.layers); }
       if (kind !== "read") setDirty(false);
@@ -1227,7 +1276,7 @@ function usedMap() {
 
 function checkPlug() {
   api("/api/keypad").then(r => {
-    $("plug").textContent = { qmk: { "old firmware": "Keypad connected. Press “Send to keypad” once to see key presses here.", denied: "Keypad connected. Run util/linux/install.sh again to see key presses here." }[liveProblem] || "Keypad connected" + (liveLayer === null ? "" : ", on layer " + liveLayer) + usedMap(), bootloader: "Keypad ready to flash", none: "Keypad not connected" }[r.keypad] || "";
+    $("plug").textContent = { qmk: { "old firmware": "Keypad connected. Press “Send to keypad” once to see key presses here.", denied: "Keypad connected. Run util/linux/install.sh again to see key presses here." }[liveProblem] || "Keypad connected" + (liveLayer === null ? "" : ", on layer " + liveLayer) + usedMap(), razer: "Keypad with Razer's firmware. Flashing puts QMK on and keeps a copy of Razer's first.", bootloader: "Keypad ready to flash", none: "Keypad not connected" }[r.keypad] || "";
     $("plug").className = r.keypad === "none" ? "soft" : "soft in";
   }).catch(() => {});
   if (A) api("/api/apps").then(r => {
@@ -1254,6 +1303,7 @@ $("send").onclick = send;
 $("cancel").onclick = () => { cancelled = true; api("/api/cancel", {}); };
 $("logBtn").onclick = () => showLog($("log").hidden);
 menu("flash", () => { buildNote = ""; start("flash"); });
+menu("restore", () => { if (confirm("Put Razer's firmware back on the keypad? QMK and your keymap come off it; this app keeps your keymap.")) start("restore"); });
 menu("build", () => { buildNote = ""; start("build"); });
 menu("revert", () => { if (confirm("Throw away your unsaved changes?")) load(); });
 menu("defaults", () => { if (confirm("Replace every layer with the default keymap?")) replace(S.defaults.map(l => l.slice())); });

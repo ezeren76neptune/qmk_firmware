@@ -24,7 +24,7 @@ DATA = [
     ("quantum/keycodes.h", "quantum"),
     ("util/windows/orbweaver_keymap.ico", "util/windows"),
 ]
-SOURCES = ["util/razer_orbweaver_app.py", "util/razer_orbweaver_editor.py", "util/razer_orbweaver_keymap.py",
+SOURCES = ["util/razer_orbweaver_app.py", "util/razer_orbweaver_editor.py", "util/razer_orbweaver_keymap.py", "util/razer_orbweaver_stock.py",
            "util/razer_orbweaver_usb_flash.py", "util/linux/orbweaver_apps.py"]
 
 

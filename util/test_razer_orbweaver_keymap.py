@@ -59,4 +59,19 @@ for text in ("KC_BANANA", "MEH(KC_A)", "LT(1,LCTL(KC_A))", "LT(99,KC_A)", "TO(x)
         pass
 layers = editor.DEFAULT_LAYERS
 assert reader.to_layout(reader.to_matrix(layers)) == layers
+
+# Razer's firmware: its command, and telling its backups apart
+import razer_orbweaver_stock as stock  # noqa: E402
+
+report = stock.razer_report(0x00, 0x04, [0x01, 0x00])
+assert len(report) == 90 and report[1] == 0xFF and report[5:9] == bytes([2, 0x00, 0x04, 0x01])
+assert report[88] == 0x00 ^ 0x00 ^ 0x00 ^ 2 ^ 0x00 ^ 0x04 ^ 0x01  # XOR of bytes 2-87
+oem = struct.pack("<II", 0x10000600, 0x1101) + b"\x5A" * 0x200 + struct.pack("<HH", 0x1532, 0x0113) + b"\xFF" * 0x100
+assert stock.oem_firmware(oem) == oem.rstrip(b"\xFF")
+assert stock.oem_firmware(b"\xEE" * 0x1000 + oem.ljust(0x5000 - 0x1000, b"\xFF") + b"\xFF" * 0x1000) == oem.rstrip(b"\xFF")
+try:
+    stock.oem_firmware(patched)
+    raise SystemExit("QMK is not Razer's firmware")
+except stock.FlashError:
+    pass
 print("ok")

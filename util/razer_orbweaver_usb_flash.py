@@ -199,12 +199,14 @@ class PyUsbDevice:
                                  "(see its header), or run as root")
             raise FlashError(f"control request 0x{args[1]:02X} failed ({e})")
 
+    pause = 0.002  # see ctrl_out; a reader that checks its results may go faster
+
     def ctrl_out(self, req, value, data=b""):
         self._xfer(OUT, req, value, 0, bytes(data))
         # The bootloader acknowledges a request before it has carried it out, and
         # Linux is quick enough to read the status too early (0x7B or nothing came
         # back for half the compares; none of 1000 with this pause).
-        time.sleep(0.002)
+        time.sleep(self.pause)
 
     def ctrl_in(self, req, value, length):
         return bytes(self._xfer(IN, req, value, 0, length))
