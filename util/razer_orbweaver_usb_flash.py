@@ -4,10 +4,10 @@
 Needs the one-time setup from util/razer_orbweaver_image.py (Razer bootloader
 at 0x0000, QMK at 0x1000). Then, to update:
 
-  1. put the keypad in its bootloader. On Linux this tool does that itself if
-     the QMK on the keypad is recent enough (vendor request 0x03, stock.c);
-     otherwise FN + key 05 (QK_BOOT) in QMK, or hold key 01 while plugging it
-     in. It shows up as "Razer Bootloader" 1532:110D.
+  1. put the keypad in its bootloader. This tool does that itself if the QMK
+     on the keypad is recent enough (request 0x03, stock.c); otherwise FN +
+     key 05 (QK_BOOT) in QMK, or hold key 01 while plugging it in. It shows up
+     as "Razer Bootloader" 1532:110D.
   2. python util/razer_orbweaver_usb_flash.py razer_orbweaver_stock_default.bin
 
 The bootloader protocol (read out of the bootloader code, Synapse never used
@@ -18,32 +18,42 @@ publicly): vendor control requests on endpoint 0, request type ignored.
                       address in another page (an out-of-range one included)
   0x87 OUT, data      compare the data with flash at wValue -> status
   0x8F IN, 1 byte     status: 1 = ok, 0xFF = failed or busy
+  0x83 IN, 2 bytes    sum of every flash byte 0x87 has looked at, the one that
+                      differed included (wValue 1: start again from 0)
   0x84 OUT, no data   write the "application valid" marker and reset
 Only 0x1000-0x4FFF can be erased or written, so the bootloader itself and
 Razer's sector 5 are out of reach of this tool.
 
-On Windows it uses the WinUSB driver Razer's rzrbtldr.inf installs (part of
-Synapse; already present if Synapse was ever installed). Elsewhere it uses
-pyusb (pip install pyusb).
+On Windows the bootloader needs a WinUSB driver: the one Razer's rzrbtldr.inf
+installs (part of Synapse; already present if Synapse was ever installed), or
+one installed with Zadig. Without either this tool leaves the keypad alone,
+because a keypad sent to its bootloader stays there until it is flashed.
+Elsewhere it uses pyusb (pip install pyusb).
 
 usage: razer_orbweaver_usb_flash.py QMK.bin [--wait SECONDS] [--no-reset]
        razer_orbweaver_usb_flash.py --exit     leave the bootloader without flashing
 """
 
 import argparse
+import glob
 import hashlib
+import os
+import re
 import struct
 import sys
 import threading
 import time
 
 VID, PID = 0x1532, 0x110D
-DEVICE_INTERFACE_GUID = "{C9348766-D27C-41EE-B2BE-EA9412F72B52}"  # from rzrbtldr.inf
+DEVICE_INTERFACE_GUID = "{C9348766-D27C-41EE-B2BE-EA9412F72B52}"  # from rzrbtldr.inf; Zadig makes up its own
+WINDOWS_ID = f"VID_{VID:04X}&PID_{PID:04X}"
+GUID_RE = re.compile(r"\{[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}")
 APP_BASE, APP_END = 0x1000, 0x5000
 SECTOR, PAGE, CHUNK = 0x1000, 0x100, 64
 
-REQ_WRITE, REQ_ERASE, REQ_FINISH, REQ_VERIFY, REQ_STATUS = 0x81, 0x82, 0x84, 0x87, 0x8F
+REQ_WRITE, REQ_ERASE, REQ_SUM, REQ_FINISH, REQ_VERIFY, REQ_STATUS = 0x81, 0x82, 0x83, 0x84, 0x87, 0x8F
 OUT, IN = 0x40, 0xC0  # vendor request to the device
+RESET_S = 1  # for the keypad to be gone from USB after a reset
 
 
 class FlashError(Exception):
@@ -96,8 +106,9 @@ class WinUsbDevice:
 
     @staticmethod
     def find():
-        """Device paths of present devices with Razer's bootloader interface GUID."""
-        return windows_device_paths(DEVICE_INTERFACE_GUID)
+        """Device paths of the bootloaders present that have a WinUSB driver."""
+        paths = [p for guid in windows_bootloader_guids() for p in windows_device_paths(guid)]
+        return [p for p in paths if WINDOWS_ID.lower() in p.lower()]
 
     def _xfer(self, rtype, req, value, data, length):
         ct = self.ct
@@ -164,6 +175,41 @@ def windows_device_paths(interface_guid):
     finally:
         sa.SetupDiDestroyDeviceInfoList(hdev)
     return paths
+
+
+def windows_bootloader_guids():
+    """The interface GUIDs the bootloader can be opened by: Razer's, and those
+    Windows noted for it when its driver was installed (Zadig's are random)."""
+    import winreg
+    guids = {DEVICE_INTERFACE_GUID}
+    base = rf"SYSTEM\CurrentControlSet\Enum\USB\{WINDOWS_ID}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as k:
+            ports = [winreg.EnumKey(k, i) for i in range(winreg.QueryInfoKey(k)[0])]
+    except OSError:
+        return guids  # it was never plugged in here
+    for port in ports:
+        for name in ("DeviceInterfaceGUIDs", "DeviceInterfaceGUID"):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"{base}\{port}\Device Parameters") as k:
+                    value = winreg.QueryValueEx(k, name)[0]
+            except OSError:
+                continue
+            guids.update(g.upper() for g in ([value] if isinstance(value, str) else value) if GUID_RE.fullmatch(g))
+    return guids
+
+
+def windows_driver_installed():
+    """Whether Windows has a WinUSB driver to give the bootloader when it appears."""
+    for inf in glob.glob(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "INF", "oem*.inf")):
+        try:
+            with open(inf, "rb") as f:
+                text = f.read().replace(b"\0", b"").lower()  # UTF-16 or not
+        except OSError:
+            continue
+        if WINDOWS_ID.lower().encode() in text and b"winusb" in text:
+            return True
+    return False
 
 
 class PyUsbDevice:
@@ -321,22 +367,41 @@ def ask_for_bootloader():
     return True
 
 
+NO_DRIVER = ("Windows has no driver for the keypad's bootloader (1532:110D), so the keypad was left as it is. Plug it in "
+             "with key 01 held (if that does nothing, with thumb Space and Alt held), install WinUSB for \"Razer "
+             "Bootloader\" with Zadig (zadig.akeo.ie), and try again. Razer Synapse 2 installs a driver too.")
+
+
+def require_driver():
+    """Before anything sends the keypad to its bootloader: without a driver it would
+    be stranded there. QMK marks an update as in progress, so not even unplugging
+    the keypad would bring it back."""
+    if sys.platform == "win32" and not bootloader_present() and not windows_driver_installed():
+        raise FlashError(NO_DRIVER)
+
+
 def open_bootloader(wait_s, ask=True, log=print, stop=lambda: False):
-    if ask and not bootloader_present() and ask_for_bootloader():
+    require_driver()
+    asked = ask and not bootloader_present() and ask_for_bootloader()
+    if asked:
         log("asked the keypad to start its bootloader")
-    deadline = time.time() + wait_s
+    started = time.time()
+    deadline = started + wait_s
     told = False
-    while not stop():
-        if sys.platform == "win32":
-            paths = WinUsbDevice.find()
-            if paths:
-                return WinUsbDevice(paths[0])
-        else:
-            devs = PyUsbDevice.find()
-            if devs:
-                return PyUsbDevice(devs[0])
+    while True:
+        backend = WinUsbDevice if sys.platform == "win32" else PyUsbDevice
+        found = backend.find()
+        # cancelled: a keypad that was sent here is on its way, and has to be sent back
+        if stop() and (found or not asked or time.time() > started + 5):
+            if found and asked:
+                dev = backend(found[0])
+                leave(dev)
+                dev.close()
+            raise FlashError("cancelled")
+        if found:
+            return backend(found[0])
         if time.time() >= deadline:
-            hint = ("On Windows it needs Razer's rzrbtldr driver (installed with Synapse) or WinUSB via Zadig."
+            hint = ("If Device Manager lists it, give it the WinUSB driver with Zadig (zadig.akeo.ie)."
                     if sys.platform == "win32" else
                     "Check that `lsusb` lists 1532:110d; for access without root install util/udev/50-razer-orbweaver.rules.")
             raise FlashError("Razer bootloader (1532:110D) not found. Press FN + key 05, or hold key 01 while "
@@ -345,7 +410,15 @@ def open_bootloader(wait_s, ask=True, log=print, stop=lambda: False):
             log(f"waiting up to {wait_s} s for the Razer bootloader (FN + key 05, or hold key 01 while plugging in) ...")
             told = True
         time.sleep(0.5)
-    raise FlashError("cancelled")
+
+
+def leave(dev):
+    """Start the firmware that is there, for a keypad that QMK sent to the bootloader."""
+    try:
+        dev.ctrl_out(REQ_FINISH, 0)  # it resets mid-request
+    except FlashError:
+        pass
+    time.sleep(RESET_S)  # until then it could be taken for a keypad that is ready
 
 
 # --------------------------------------------------------------------------- protocol
@@ -403,7 +476,7 @@ def flash(dev, app, log=print, reset=True):
             dev.ctrl_out(REQ_FINISH, 0)  # the keypad resets mid-request, so an error here is normal
         except FlashError:
             pass
-        log("marker written, keypad restarting into QMK")
+        log("marker written, keypad restarting")
 
 
 def flash_file(app, log=print, wait=60, reset=True, stop=lambda: False):
@@ -418,17 +491,20 @@ def flash_file(app, log=print, wait=60, reset=True, stop=lambda: False):
     finally:
         dev.close()
     if reset:
-        # QMK's bootloader key uses the flash marker, which the update clears.
-        # A keypad sent here with Razer's RAM request word (0xAAAAAAAA at
-        # 0x10000FF8, e.g. by an older build) comes back to the bootloader
-        # until it loses power.
-        time.sleep(3)
-        try:
-            back = bootloader_present()
-        except FlashError:
-            back = False
-        if back:
-            log("note: the keypad came back as the bootloader; unplug it and plug it back in to start QMK")
+        check_restart(log)
+
+
+def check_restart(log):
+    """QMK's bootloader key uses the flash marker, which an update clears. A keypad
+    sent to its bootloader with Razer's RAM request word (0xAAAAAAAA at 0x10000FF8,
+    e.g. by an older build) may come back to it until it loses power."""
+    time.sleep(3)
+    try:
+        back = bootloader_present()
+    except FlashError:
+        back = False
+    if back:
+        log("note: the keypad came back as the bootloader; unplug it and plug it back in to start it")
 
 
 def main(argv=None):
@@ -450,10 +526,7 @@ def main(argv=None):
         except FlashError as e:
             print(f"error: {e}")
             return 1
-        try:
-            dev.ctrl_out(REQ_FINISH, 0)  # the keypad resets mid-request
-        except FlashError:
-            pass
+        leave(dev)
         dev.close()
         print("marked the firmware valid; the keypad is restarting")
         return 0

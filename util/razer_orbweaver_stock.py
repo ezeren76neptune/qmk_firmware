@@ -2,7 +2,7 @@
 """Razer's own firmware on an Orbweaver and QMK, both ways, over USB only.
 
     razer_orbweaver_stock.py backup OEM.bin      copy the Razer firmware off the keypad
-    razer_orbweaver_stock.py install QMK.bin     back it up (if not done yet), then put QMK on
+    razer_orbweaver_stock.py install QMK.bin     the same (if not done yet), then put QMK on
     razer_orbweaver_stock.py restore OEM.bin     put the Razer firmware back (from QMK too)
 
 No opening of the keypad, and no serial adapter:
@@ -11,17 +11,21 @@ No opening of the keypad, and no serial adapter:
   updates: "set device mode" (class 0x00, id 0x04) to mode 1, in a 90-byte
   feature report.
 * The bootloader cannot send flash contents, but it compares data with flash
-  (request 0x87, see razer_orbweaver_usb_flash.py), so each byte of the
-  firmware is found by asking. Its address check (at 0x0814 in v1.01) lets
+  (request 0x87, see razer_orbweaver_usb_flash.py) and adds every byte it looks
+  at to a checksum (request 0x83, routine at 0x02D8 in v1.01). So a compare with
+  anything and a look at the checksum give one byte: under two minutes for the
+  whole firmware, and then every block is compared. Its address check (at 0x0814 in v1.01) lets
   compare, erase and write reach 0x1000-0x4FFF only: the firmware, which is
   what QMK replaces. The bootloader at 0x0000-0x0FFF is out of reach both ways,
   so it never needs a backup. Neither are Razer's settings at 0x5000; with them
   blank, Razer's firmware starts with its factory defaults (it checks their
   checksum at 0x11B4 in v1.01), so only Synapse profiles are lost.
 * Razer's way into the bootloader leaves a word in RAM that keeps it there
-  until the keypad loses power. Installing clears it (with the settings blank,
-  the bootloader's first erase does), so only after a backup on its own does
-  the keypad need unplugging once.
+  until the keypad loses power. Installing clears it: the bootloader's first
+  erase does, as long as its marker at 0x5FFC is blank (0x0940 in v1.01), and
+  Razer's firmware blanks that on the way. So a keypad with Razer's firmware is
+  never told to leave its bootloader, which would write that marker. After a
+  backup on its own, or a cancelled one, it needs unplugging once.
 
 The backup is Razer's code: keep it for yourself.
 """
@@ -29,13 +33,15 @@ The backup is Razer's code: keep it for yourself.
 import argparse
 import collections
 import hashlib
+import os
 import struct
 import sys
 import time
 from pathlib import Path
 
+import razer_orbweaver_keymap as keypad_keymap
 import razer_orbweaver_usb_flash as usbflash
-from razer_orbweaver_usb_flash import APP_BASE, APP_END, REQ_STATUS, REQ_VERIFY, FlashError
+from razer_orbweaver_usb_flash import APP_BASE, APP_END, REQ_SUM, REQ_VERIFY, FlashError
 
 RAZER_VID, RAZER_PID = 0x1532, 0x0113
 BLOCK = 64
@@ -112,20 +118,23 @@ def razer_to_bootloader():
                          if e.errno == 13 else f"Razer's firmware did not take the command ({e})")
 
 
-def to_bootloader(log, wait=60):
+def to_bootloader(log, wait=60, stop=lambda: False):
     """The bootloader, from Razer's firmware, from QMK, or already there."""
+    usbflash.require_driver()
     if not usbflash.bootloader_present() and razer_present():
         log("asking Razer's firmware to start its bootloader")
         razer_to_bootloader()
-    return usbflash.open_bootloader(wait, log=log)
+    dev = usbflash.open_bootloader(wait, log=log, stop=stop)
+    log("Razer bootloader found")
+    return dev
 
 
 # --------------------------------------------------------------------------- reading through compare
 
-def read_firmware(dev, log=print):
-    """0x1000-0x4FFF through the bootloader's compare request. A quick pass that
-    may now and then be wrong, then every block compared with full care and read
-    again carefully if it differs."""
+def read_firmware(dev, log=print, stop=lambda: False):
+    """0x1000-0x4FFF through the bootloader. A quick pass, then every block compared
+    as a whole; blocks that differ are read again with more time, and at last by
+    guessing, which needs only the compare request."""
     def same(addr, data):
         dev.ctrl_out(REQ_VERIFY, addr, data)
         for _ in range(20):
@@ -135,19 +144,41 @@ def read_firmware(dev, log=print):
                 time.sleep(0.0005)
         raise FlashError("the bootloader keeps giving no status")
 
+    def total():
+        reply = dev.ctrl_in(REQ_SUM, 0, 2)
+        return int.from_bytes(reply, "little") if len(reply) == 2 else -1
+
+    def block_by_sum(addr):
+        """The compare adds each byte of flash it looks at to a sum, and stops at the
+        first that differs. So comparing with the bytes known so far and one more
+        adds those and the next byte."""
+        block, before = b"", total()
+        while len(block) < BLOCK:
+            word = b""
+            while len(word) < 4:  # word-aligned compares only
+                dev.ctrl_out(REQ_VERIFY, addr + len(block), word + b"\0")
+                after = total()
+                word += bytes([(after - before - sum(word)) & 0xFF])  # a wrong one shows when the block is compared
+                before = after
+            block += word
+        return block
+
     seen = collections.Counter({0xFF: 2, 0x00: 1})  # guess the commonest bytes first
 
-    def read_word(addr):
-        known = b""
-        while len(known) < 4:  # word-aligned compares only: the M0 faults on unaligned ones
-            for guess in sorted(range(256), key=lambda b: -seen[b]):
-                if same(addr, known + bytes([guess])):
-                    known += bytes([guess])
-                    seen[guess] += 1
-                    break
-            else:
-                raise FlashError(f"no byte value matches at 0x{addr + len(known):04X}")
-        return known
+    def block_by_guessing(addr):
+        block = b""
+        while len(block) < BLOCK:
+            word = b""
+            while len(word) < 4:
+                for guess in sorted(range(256), key=lambda b: -seen[b]):
+                    if same(addr + len(block), word + bytes([guess])):
+                        word += bytes([guess])
+                        seen[guess] += 1
+                        break
+                else:
+                    raise FlashError(f"no byte value matches at 0x{addr + len(block) + len(word):04X}")
+            block += word
+        return block
 
     end = APP_END  # the blank tail costs one compare a block
     while end > APP_BASE and same(end - BLOCK, b"\xFF" * BLOCK):
@@ -155,39 +186,117 @@ def read_firmware(dev, log=print):
     log(f"firmware is 0x{APP_BASE:04X}-0x{end - 1:04X}; reading it")
     image = bytearray(b"\xFF" * (APP_END - APP_BASE))
     started = time.monotonic()
-    fast = getattr(dev, "pause", None)
-    for careful in (False, True):
-        if fast is not None:
-            dev.pause = fast if careful else 0.0002
-        todo = [a for a in range(APP_BASE, end, BLOCK) if not careful or not ok.get(a)]
-        for n, block in enumerate(todo, 1):
-            for addr in range(block, block + BLOCK, 4):
-                image[addr - APP_BASE:addr - APP_BASE + 4] = read_word(addr)
-            if n % 16 == 0 or n == len(todo):
-                log(f"\r  {'checking again' if careful else 'read'} {n}/{len(todo)} blocks, {time.monotonic() - started:.0f} s", end="")
+    slow = getattr(dev, "pause", None)
+    todo = list(range(APP_BASE, end, BLOCK))
+    for name, read_block, pause in (("read", block_by_sum, 0.0002), ("checking again", block_by_sum, slow),
+                                    ("guessing", block_by_guessing, slow)):
+        try:
+            if slow is not None:
+                dev.pause = pause
+            for n, block in enumerate(todo, 1):
+                if stop():
+                    raise FlashError("cancelled")
+                image[block - APP_BASE:block - APP_BASE + BLOCK] = read_block(block)
+                if n % 8 == 0 or n == len(todo):
+                    log(f"\r  {name} {n}/{len(todo)} blocks, {time.monotonic() - started:.0f} s", end="")
+        finally:
+            if slow is not None:
+                dev.pause = slow
         log("")
-        if fast is not None:
-            dev.pause = fast
-        ok = {a: same(a, bytes(image[a - APP_BASE:a - APP_BASE + BLOCK])) for a in range(APP_BASE, APP_END, BLOCK)}
-        bad = [a for a, good in ok.items() if not good]
-        if not bad:
+        todo = [a for a in range(APP_BASE, APP_END, BLOCK) if not same(a, bytes(image[a - APP_BASE:a - APP_BASE + BLOCK]))]
+        if not todo:
             return bytes(image)
-        log(f"{len(bad)} blocks did not compare equal; reading them again carefully")
-    raise FlashError(f"{len(bad)} blocks still differ after reading them again")
+        log(f"{len(todo)} blocks did not compare equal; reading them again")
+    raise FlashError(f"{len(todo)} blocks still differ after reading them again")
 
 
 # --------------------------------------------------------------------------- the commands
 
-def backup(out, log=print, dev=None):
-    dev = dev or to_bootloader(log)
-    log("Razer bootloader found")
-    image = read_firmware(dev, log)
-    usbflash.check_app(image.rstrip(b"\xFF"))
-    if razer_like(image):
-        log("this looks like Razer's firmware")
-    Path(out).write_bytes(image)
-    log(f"wrote {out}: sha256 {hashlib.sha256(image).hexdigest()}")
-    return dev
+def save(image, out, log):
+    """Keep a copy of Razer's firmware; a file is only there once it is whole."""
+    tmp = Path(f"{out}.tmp")
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    tmp.write_bytes(image)
+    os.replace(tmp, out)
+    log(f"Razer's firmware saved to {out}: sha256 {hashlib.sha256(image).hexdigest()}")
+
+
+def have_copy(path):
+    try:
+        return bool(oem_firmware(Path(path).read_bytes()))
+    except (OSError, FlashError):
+        return False
+
+
+def runs_qmk():
+    try:
+        return bool(usbflash.keypad_request(0x01))
+    except usbflash.KeypadError as e:
+        return e.problem == "old firmware"
+
+
+def may_be_razers(dev, qmk):
+    """Whether the flash may hold Razer's firmware: not QMK (recent enough to have a
+    marked keymap), nor what an update of it that was cut short leaves behind."""
+    flash = keypad_keymap.UsbFlash(dev)
+    others = ((keypad_keymap.KEYMAP_AT, keypad_keymap.KEYMAP_MARK), (APP_BASE, qmk[:BLOCK]), (APP_BASE, b"\xFF" * BLOCK))
+    return not any(flash.same(addr, data) for addr, data in others)
+
+
+def backup(out, log=print, wait=60, stop=lambda: False):
+    """Copy Razer's firmware off the keypad."""
+    if runs_qmk():
+        raise FlashError("the keypad has QMK on it, not Razer's firmware")
+    dev = to_bootloader(log, wait, stop)
+    try:
+        image = read_firmware(dev, log, stop)
+    finally:
+        dev.close()
+    oem_firmware(image)
+    save(image, out, log)
+
+
+def install(qmk, copy, log=print, wait=60, stop=lambda: False, step=lambda name: None):
+    """Put QMK on the keypad, whatever is on it. Razer's firmware is kept in the file
+    `copy` first, unless it is there already. This goes by what is in the flash: a
+    keypad can be in its bootloader with Razer's firmware still on it, for example
+    when an earlier copy was cut short."""
+    usbflash.check_app(qmk)
+    log(f"{len(qmk)} bytes, sha256 {hashlib.sha256(qmk).hexdigest()}")
+    dev = to_bootloader(log, wait, stop)
+    try:
+        razers = may_be_razers(dev, qmk)
+        if razers and not have_copy(copy):
+            step("backing up Razer's firmware")
+            image = read_firmware(dev, log, stop)
+            if razer_like(image):
+                save(image, copy, log)
+            else:
+                log("that is not Razer's firmware, so there is nothing to keep")
+        if stop():
+            if not razers:  # QMK asked for an update, and the keypad would wait for it even after unplugging
+                usbflash.leave(dev)
+            raise FlashError("cancelled")
+        step("flashing")
+        usbflash.flash(dev, qmk, log=log)
+    finally:
+        dev.close()
+    usbflash.check_restart(log)
+
+
+def restore(oem, log=print, wait=60, stop=lambda: False, step=lambda name: None):
+    """Put Razer's firmware back, from a copy of it."""
+    image = oem_firmware(oem)
+    dev = to_bootloader(log, wait, stop)
+    try:
+        if stop():
+            usbflash.leave(dev)
+            raise FlashError("cancelled")
+        step("flashing")
+        usbflash.flash(dev, image, log=log)
+    finally:
+        dev.close()
+    usbflash.check_restart(log)
 
 
 def oem_firmware(image):
@@ -224,31 +333,13 @@ def main(argv=None):
 
     try:
         if args.command == "backup":
-            dev = backup(args.out, log)
-            dev.close()
+            backup(args.out, log)
             log("done; unplug the keypad and plug it back in to start Razer's firmware again")
         elif args.command == "install":
-            qmk = Path(args.qmk).read_bytes()
-            usbflash.check_app(qmk)
-            dev = None
-            if razer_present() or not Path(args.backup).exists():
-                dev = backup(args.backup, log)
-            else:
-                log(f"{args.backup} is there already: not backing up again")
-            if dev is None:
-                dev = to_bootloader(log)
-            try:
-                usbflash.flash(dev, qmk, log=log)
-            finally:
-                dev.close()
+            install(Path(args.qmk).read_bytes(), args.backup, log)
             log("QMK is on")
         else:
-            image = oem_firmware(Path(args.oem).read_bytes())
-            dev = to_bootloader(log)
-            try:
-                usbflash.flash(dev, image, log=log)
-            finally:
-                dev.close()
+            restore(Path(args.oem).read_bytes(), log)
             log("Razer's firmware is back, with its factory settings.")
     except (FlashError, OSError) as e:
         log(f"error: {e}")

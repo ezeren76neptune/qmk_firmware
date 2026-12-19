@@ -9,7 +9,8 @@ on:
     paths:
       - "keyboards/razer/orbweaver/**"
       - "util/razer_orbweaver_*.py"
-      - "util/test_razer_orbweaver_keymap.py"
+      - "util/test_razer_orbweaver_*.py"
+      - "util/licenses/**"
       - "util/linux/**"
       - "util/udev/50-razer-orbweaver.rules"
       - "tmk_core/protocol/**"

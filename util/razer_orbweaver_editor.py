@@ -11,16 +11,17 @@ Runs on Windows, Linux and macOS with Python 3.8+; the editor itself needs
 nothing else. Building needs one of:
   * the QMK CLI with its ARM toolchain (`qmk setup`), or
   * Docker (uses the ghcr.io/qmk/qmk_cli image)
-Flashing goes through util/razer_orbweaver_usb_flash.py: on Windows it uses
-Razer's WinUSB driver (installed with Synapse), on Linux pyusb plus
-util/udev/50-razer-orbweaver.rules. Reading goes through
-util/razer_orbweaver_keymap.py and needs the same.
+Flashing goes through util/razer_orbweaver_usb_flash.py: on Windows it needs a
+WinUSB driver for the bootloader (Razer Synapse installs one, or Zadig), on
+Linux pyusb plus util/udev/50-razer-orbweaver.rules. Reading goes through
+util/razer_orbweaver_keymap.py.
 
 usage: python util/razer_orbweaver_editor.py [--keymap mine] [--port 8765]
                                              [--builder auto|qmk|docker] [--no-browser]
 """
 
 import argparse
+import io
 import json
 import os
 import re
@@ -54,6 +55,7 @@ if PACKAGED:
     PREBUILT = Path(sys._MEIPASS) / "firmware" / "razer_orbweaver_stock_default.bin"
 IMAGE = "ghcr.io/qmk/qmk_cli"
 VOLUME = "qmk_orbweaver"  # Windows: building in a Docker volume is far faster than a bind mount
+SYNCED = ".orbweaver_synced"  # in that volume: the commit and the uncommitted files it was last given
 MAX_LAYERS = keypad_keymap.SAVED_LAYERS  # the most the keypad's three LEDs can show
 KEYCODE_RE = re.compile(r"^[A-Za-z0-9_(), |]{1,64}$")
 
@@ -175,6 +177,9 @@ class Job:
                 self.lines.append(line.rstrip("\r\n"))
             self.last_progress = progress
 
+    def at(self, step):
+        self.step = step
+
     def snapshot(self, since):
         with self.lock:
             return {"state": self.state, "step": self.step, "lines": self.lines[since:], "next": len(self.lines),
@@ -231,22 +236,53 @@ def build_docker_bind(job, keymap):
     return rc == 0
 
 
-def repo_files_for_sync():
-    """Files in this fork that differ from what a plain QMK checkout has: the
-    ones git sees as modified or untracked."""
+def git_lines(repo, *args):
+    """The file names (or the one value) a git command prints, or None if it fails."""
     try:
-        r = subprocess.run(["git", "-C", str(REPO), "ls-files", "-m", "-o", "--exclude-standard"],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode == 0:
-            return [f for f in r.stdout.splitlines() if f and (REPO / f).is_file()]
-    except OSError:
-        pass
-    roots = ["keyboards/razer", "platforms", "builddefs", "data", "lib/python/qmk", "util"]
-    return [str(p.relative_to(REPO)).replace("\\", "/") for r in roots for p in (REPO / r).rglob("*") if p.is_file()]
+        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return [f for f in re.split(r"[\0\n]", r.stdout.decode("utf-8", "replace")) if f] if r.returncode == 0 else None
 
 
-def tar_into_volume(job, members, label):
-    """Stream files from the repo into the Docker volume."""
+def changes_since(repo, synced):
+    """What differs between a copy of the repository and the repository now, for
+    the note that copy was given last time: (files to copy, files to delete,
+    the new note). None if git cannot tell, so that everything has to be copied."""
+    head = git_lines(repo, "rev-parse", "HEAD")
+    dirty = git_lines(repo, "ls-files", "-z", "-m", "-o", "--exclude-standard")
+    if not head or dirty is None:
+        return None
+    note = {"commit": head[0], "dirty": dirty}
+    try:
+        # against the files as they are now, so commits, pulls and other branches count too
+        changed = git_lines(repo, "diff", "-z", "--name-only", "--no-renames", "--ignore-submodules=dirty", synced["commit"], "--")
+        before = synced["dirty"]  # some of these may have been put back since
+    except (KeyError, TypeError):
+        return None
+    if changed is None:
+        return None
+    copy, delete = set(), set()
+    for f in {*changed, *dirty, *before}:
+        p = Path(repo) / f
+        if p.is_dir():  # a submodule at another commit
+            copy.update(q.relative_to(repo).as_posix() for q in p.rglob("*") if q.is_file() and q.name != ".git")
+        else:
+            (copy if p.is_file() else delete).add(f)
+    return sorted(copy), sorted(delete), note
+
+
+def every_file(repo):
+    out = []
+    for root, dirs, names in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in (".git", ".build", "__pycache__")]
+        out += [Path(root, n).relative_to(repo).as_posix() for n in names]
+    return out
+
+
+def tar_into_volume(job, members, label, note=None):
+    """Stream files from the repo into the Docker volume. The note goes last, so
+    that a copy that was cut short does not count."""
     p = subprocess.Popen(["docker", "run", "--rm", "-i", "-v", f"{VOLUME}:/qmk_firmware", "-w", "/qmk_firmware",
                           IMAGE, "tar", "-xf", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     n = 0
@@ -256,6 +292,11 @@ def tar_into_volume(job, members, label):
             n += 1
             if n % 2000 == 0:
                 job.log(f"  {label}: {n} files ...")
+        if note:
+            data = json.dumps(note).encode()
+            info = tarfile.TarInfo(SYNCED)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
     p.stdin.close()
     out = p.stdout.read().decode("utf-8", "replace").strip()
     p.wait()
@@ -266,23 +307,32 @@ def tar_into_volume(job, members, label):
 
 def build_docker_volume(job, keymap):
     """Windows: keep a copy of the tree in a Docker volume and sync changes."""
-    have = subprocess.run(["docker", "run", "--rm", "-v", f"{VOLUME}:/q", IMAGE, "test", "-f", "/q/Makefile"],
-                          capture_output=True).returncode == 0
-    if not have:
-        job.log(f"first build: copying the QMK tree into Docker volume '{VOLUME}' (a few minutes, once) ...")
-        files = []
-        for root, dirs, names in os.walk(REPO):
-            dirs[:] = [d for d in dirs if d not in (".git", ".build", "__pycache__")]
-            for n in names:
-                files.append(os.path.relpath(os.path.join(root, n), REPO).replace("\\", "/"))
-        if not tar_into_volume(job, files, "copy"):
+    in_volume = ["docker", "run", "--rm", "-i", "-v", f"{VOLUME}:/qmk_firmware", "-w", "/qmk_firmware", IMAGE]
+    r = subprocess.run(in_volume + ["cat", SYNCED], capture_output=True)
+    try:
+        synced = json.loads(r.stdout)
+    except ValueError:
+        synced = None  # a new volume, or one from before it had a note
+    changes = changes_since(REPO, synced)
+    if changes:
+        copy, delete, note = changes
+        job.log(f"syncing {len(copy)} changed files into the build volume")
+        if delete:
+            names = "".join(f + "\0" for f in delete).encode()
+            if subprocess.run(in_volume + ["xargs", "-0", "rm", "-f", "--"], input=names, capture_output=True).returncode != 0:
+                job.log("could not delete old files in the build volume")
+                return False
+    else:
+        job.log(f"copying the QMK tree into Docker volume '{VOLUME}' (a few minutes, once) ...")
+        if subprocess.run(in_volume + ["find", ".", "-mindepth", "1", "-delete"], capture_output=True).returncode != 0:
+            job.log("could not empty the build volume")
             return False
-    changed = repo_files_for_sync()
-    km_dir = f"keyboards/razer/orbweaver/stock/keymaps/{keymap}/keymap.json"
-    if km_dir not in changed:
-        changed.append(km_dir)
-    job.log(f"syncing {len(changed)} changed files into the build volume")
-    if not tar_into_volume(job, changed, "sync"):
+        head = git_lines(REPO, "rev-parse", "HEAD")
+        dirty = git_lines(REPO, "ls-files", "-z", "-m", "-o", "--exclude-standard")
+        copy, note = every_file(REPO), {"commit": head[0], "dirty": dirty} if head and dirty is not None else None
+    if keymap_path(keymap).exists():  # whatever git thinks of it
+        copy = sorted({*copy, keymap_path(keymap).relative_to(REPO).as_posix()})
+    if not tar_into_volume(job, copy, "copy", note):
         return False
     if run_streamed(job, ["docker", "run", "--rm", "--init", "-v", f"{VOLUME}:/qmk_firmware", "-w", "/qmk_firmware",
                           IMAGE, "make", f"{KEYBOARD}:{keymap}", "SKIP_GIT=yes"]) != 0:
@@ -349,19 +399,9 @@ def run_job(job, keymap, builder_pref, flash):
             job.state = "done"
             job.step = "built"
             return
-        log = job_logger(job)
-        if razer_stock.razer_present():  # Razer's firmware is on it: keep a copy, then put QMK on
-            job.step = "backing up Razer's firmware"
-            OEM_BACKUP.parent.mkdir(parents=True, exist_ok=True)
-            dev = razer_stock.backup(OEM_BACKUP, log) if not OEM_BACKUP.exists() else razer_stock.to_bootloader(log)
-            job.step = "flashing"
-            try:
-                keypad_keymap.usbflash.flash(dev, fw.read_bytes(), log=log)
-            finally:
-                dev.close()
-        else:
-            job.step = "waiting for the bootloader"
-            keypad_keymap.usbflash.flash_file(fw.read_bytes(), log, 300, stop=lambda: job.cancelled)
+        job.step = "waiting for the bootloader"
+        # keeps a copy of Razer's firmware first, if the keypad still has it
+        razer_stock.install(fw.read_bytes(), OEM_BACKUP, job_logger(job), 300, lambda: job.cancelled, job.at)
         job.log("done")
         job.state = "done"
         job.step = "flashed"
@@ -377,14 +417,8 @@ def run_job(job, keymap, builder_pref, flash):
 def run_restore_job(job):
     """Razer's firmware back on, from the copy run_job kept."""
     try:
-        image = razer_stock.oem_firmware(OEM_BACKUP.read_bytes())
         job.step = "waiting for the bootloader"
-        dev = razer_stock.to_bootloader(job_logger(job), 300)
-        try:
-            job.step = "flashing"
-            keypad_keymap.usbflash.flash(dev, image, log=job_logger(job))
-        finally:
-            dev.close()
+        razer_stock.restore(OEM_BACKUP.read_bytes(), job_logger(job), 300, lambda: job.cancelled, job.at)
         job.log("done")
         job.state = "done"
         job.step = "restored"
@@ -1197,7 +1231,7 @@ function poll(kind) {
     if (!asked && j.lines.some(l => l.startsWith("asked the keypad"))) asked = performance.now();
     if (j.lines.some(l => l.startsWith("waiting up to"))) missing = true;
     if (j.state === "running") {
-      if (j.step === "backing up Razer's firmware") return say("Keeping a copy of Razer's firmware first, so it can go back on later. This takes about 5 minutes; leave the keypad plugged in.");
+      if (j.step === "backing up Razer's firmware") return say("Keeping a copy of Razer's firmware first, so it can go back on later. This takes a minute or two; leave the keypad plugged in.");
       if (j.step === "flashing") return say("Flashing. Leave the keypad plugged in.");
       if (j.step !== "waiting for the bootloader") return say(buildNote + "Building the firmware. This takes about half a minute.");
       const waiting = !found && (!missing || asked && performance.now() - asked < 8000);  // it takes about a second
@@ -1210,7 +1244,7 @@ function poll(kind) {
     clearInterval(polling); polling = null; busy(false); setPress([]);
     if (j.state === "done" && kind === "read") showRead(j.layers);
     else if (j.state === "done") say(kind === "restore" ? "Razer's firmware is back, with its factory settings." : kind === "flash" ? "Flashed. The keypad is restarting with this keymap." : "Built. The firmware is ready to flash.");
-    else if (cancelled) say("Cancelled.");
+    else if (cancelled) say(found && kind === "flash" ? "Cancelled. Unplug the keypad and plug it back in if it does not work again by itself." : "Cancelled.");
     else { const why = log.textContent.match(/^error: (.*)$/m); say(why ? why[1] : kind === "read" ? "The keymap could not be read. The log says why." : "That did not work. The log says why.", true); showLog(true); }
   }).catch(e => { clearInterval(polling); polling = null; busy(false); setPress([]); say("Lost contact with the editor program: " + e.message, true); });
 }

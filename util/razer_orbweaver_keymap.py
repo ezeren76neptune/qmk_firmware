@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 
 import razer_orbweaver_usb_flash as usbflash
-from razer_orbweaver_usb_flash import APP_BASE, APP_END, REPLY_MAX, REQ_FINISH, REQ_VERIFY, FlashError, KeypadError, keypad_request
+from razer_orbweaver_usb_flash import APP_BASE, APP_END, REPLY_MAX, REQ_VERIFY, FlashError, KeypadError, keypad_request
 
 REPO = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))  # or the packaged app
 ROWS, COLS, MAX_LAYERS = 5, 6, 8
@@ -293,10 +293,7 @@ def read_keypad(log=print, wait=60, stop=lambda: False):
     try:
         return to_layout(read_layers(UsbFlash(dev), log))
     finally:
-        try:
-            dev.ctrl_out(REQ_FINISH, 0)  # back to QMK; the keypad resets mid-request
-        except FlashError:
-            pass
+        usbflash.leave(dev)  # back to QMK
         dev.close()
 
 

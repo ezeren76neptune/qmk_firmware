@@ -2,7 +2,7 @@
 """Package the Orbweaver Keymap app (util/razer_orbweaver_app.py) for the system
 this runs on, with PyInstaller: Linux gives a .tar.gz, Windows a .zip. The same
 script on both, so the two match; MANIFEST.txt in each lists the checksums of
-what they share, the firmware included.
+what they share, the firmware included, and licenses/ what the parts are under.
 
     pip install PySide6 pyinstaller (and pyusb on Linux)
     python util/razer_orbweaver_package.py razer_orbweaver_stock_default.bin
@@ -10,10 +10,13 @@ what they share, the firmware included.
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tarfile
+from importlib import metadata
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -26,6 +29,30 @@ DATA = [
 ]
 SOURCES = ["util/razer_orbweaver_app.py", "util/razer_orbweaver_editor.py", "util/razer_orbweaver_keymap.py", "util/razer_orbweaver_stock.py",
            "util/razer_orbweaver_usb_flash.py", "util/linux/orbweaver_apps.py"]
+
+
+# licences kept in the repository, and their names in the package
+LICENSES = [("LICENSE", "GPL-2.0.txt"), ("license_GPLv3.md", "GPL-3.0.txt")]
+
+
+def add_licenses(dest, linux):
+    """Licence texts of the app, its libraries and the firmware. Fails if one is missing."""
+    dest.mkdir()
+    for src, name in LICENSES:
+        shutil.copyfile(REPO / src, dest / name)
+    for text in (REPO / "util/licenses").glob("*.txt"):
+        shutil.copyfile(text, dest / text.name)
+    python = [Path(sys.base_prefix) / "LICENSE.txt", Path(sysconfig.get_path("stdlib")) / "LICENSE.txt"]
+    shutil.copyfile(next(p for p in python if p.is_file()), dest / "Python.txt")
+    for package in ["pyinstaller", "pyusb"] if linux else ["pyinstaller"]:
+        text = next(f for f in metadata.files(package) if f.name in ("COPYING.txt", "LICENSE"))
+        shutil.copyfile(text.locate(), dest / {"pyinstaller": "PyInstaller.txt", "pyusb": "pyusb.txt"}[package])
+    versions = f"Python {sys.version.split()[0]}, " + ", ".join(f"{p} {metadata.version(p)}" for p in ("PySide6", "PyInstaller"))
+    readme = dest / "README.txt"
+    readme.write_text(readme.read_text(encoding="utf-8").replace("@VERSIONS@", f"Made with {versions}."), encoding="utf-8")
+    for name in re.findall(r"[\w.-]+\.txt", readme.read_text(encoding="utf-8")):
+        if name not in ("README.txt", "MANIFEST.txt") and (linux or name != "pyusb.txt") and not (dest / name).is_file():
+            raise SystemExit(f"licenses/README.txt names {name}, which is not there")
 
 
 def sha(path):
@@ -57,6 +84,8 @@ def main(firmware):
             (app / "_internal" / lib).unlink(missing_ok=True)
         shutil.copy(REPO / "util/linux/install.sh", app)
         shutil.copy(REPO / "util/udev/50-razer-orbweaver.rules", app)
+
+    add_licenses(app / "licenses", linux)
 
     version = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     lines = [f"version {version}", f"firmware {sha(firmware)}"]

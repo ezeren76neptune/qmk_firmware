@@ -140,7 +140,8 @@ byte. Only a keycode that needs the compiler needs the source. It keeps your
 keymap in `%APPDATA%\orbweaver-keymap` or `~/.config/orbweaver-keymap`.
 `util/razer_orbweaver_package.py` makes these downloads, on each system, and
 `.github/workflows/orbweaver_app.yml` does that on GitHub and checks that the
-two carry the same firmware and code.
+two carry the same firmware and code. `licenses/` in each has the licences of
+the app, the firmware and the libraries (texts from `util/licenses`).
 
 From this repository the same editor runs as:
 
@@ -148,13 +149,14 @@ From this repository the same editor runs as:
     python3 util/razer_orbweaver_editor.py      # in the browser, Linux / macOS
     py util\razer_orbweaver_editor.py           # in the browser, Windows
 
-(run from the top of this repository) opens a page in the browser that shows the keypad. **Read from keypad** loads
-the keymap that is on it. Click a key, pick its
+Run these from the top of this repository. The editor shows the keypad, and
+**Read from keypad** loads the keymap that is on it. Click a key, pick its
 keycode (letters, symbols, modifiers, F-keys, media, backlight, layer keys,
 tap/hold keys, or any QMK keycode typed in), or tick the box above the picker
-and press the key or combination on another keyboard, then **Send to keypad**. On Linux that takes a moment and
-needs no build (see "Saving a keymap" below). With older firmware on the keypad, or for a
-keycode that only the compiler understands, it builds and flashes the firmware instead. It saves
+and press the key or combination on another keyboard, then **Send to keypad**.
+That takes a moment and needs no build (see "Saving a keymap" below). With
+older firmware on the keypad, or for a keycode that only the compiler
+understands, it builds and flashes the firmware instead. It saves
 `keyboards/razer/orbweaver/stock/keymaps/mine/keymap.json` (the keymap.json
 format QMK Configurator uses; `--keymap NAME` picks another folder), builds
 it, puts the keypad in its bootloader and writes it over USB; where the
@@ -166,8 +168,10 @@ cannot start a build or a flash.
 
 It needs Python 3.8+ and one way to build: the QMK CLI with its toolchain
 (`qmk setup`), or Docker (it runs `ghcr.io/qmk/qmk_cli`; on Windows it keeps
-the source in a Docker volume, `qmk_orbweaver`, because bind mounts are slow
-there). The same editor runs on Windows, Linux and macOS.
+a copy of the source in a Docker volume, `qmk_orbweaver`, because bind mounts
+are slow there, and updates that copy before every build with whatever changed
+in the repository: edits, commits, pulls, another branch). The same editor
+runs on Windows, Linux and macOS.
 
 On Windows it can also be installed as an app (Start Menu > Orbweaver Keymap):
 
@@ -195,8 +199,8 @@ the current user, starts the service for application maps (see below) and, with
 repository. Without the app, reading and flashing on Linux still need pyusb
 and that rule; the rule's header says how to install it by hand. Tested on
 Fedora 44 (KDE, Wayland) with Docker: reading, building and flashing. The
-downloaded apps were tested on Fedora 44 and on Windows 11 (in a VM, with the
-keypad passed through): reading, sending, live view and the built-in firmware.
+downloaded apps were tested on Fedora 44 and on Windows 11: reading, sending,
+live view, and flashing the built-in firmware.
 
 #### Live view
 
@@ -261,10 +265,9 @@ been pressed for 10 seconds.
 
 Firmware from before this can still be read, through the bootloader. That
 cannot send flash contents, but it can compare them with data it is sent, so
-the tool finds each byte of the keymap by asking, in about 10 seconds, and
-then restarts the keypad. `--bin FILE` reads the keymap out of a built
-firmware file instead. Tested on Linux, and on Windows except through the
-bootloader.
+the tool finds each byte of the keymap by asking, in about 10 seconds (half a
+minute on Windows), and then restarts the keypad. `--bin FILE` reads the
+keymap out of a built firmware file instead. Tested on Linux and Windows.
 
 Wear: NXP rates this flash for at least 10,000 erase cycles (typically
 100,000; LPC11U1x data sheet, Table 10). An update erases each sector once
@@ -283,18 +286,29 @@ No opening of the keypad is needed, and no serial adapter:
 `install` first copies Razer's firmware off the keypad, if it still has it, then
 puts QMK on. The desktop app does the same when it flashes a keypad that has
 Razer's firmware (keeping the copy in its settings folder), and **More → Put
-Razer's firmware back** undoes it. How it works, read out of Razer's v1.01
-code:
+Razer's firmware back** undoes it. On Windows the bootloader needs a driver
+first: see "Updating over USB".
+
+Both go by what is in the keypad's flash, not by how it got to its bootloader:
+unless there is a copy already, nothing is erased before one is complete.
+Cancelling, or a copy that was cut short, leaves Razer's firmware as it was
+(unplug the keypad once to start it), and the next try begins with the copy
+again.
+
+How it works, read out of Razer's v1.01 code:
 
 * Razer's firmware goes to its bootloader on the command Synapse used for
   updates: "set device mode" (class `0x00`, id `0x04`) to mode 1, a 90-byte
   feature report to interface 2. On Windows that interface is a mouse, which
   Windows keeps to itself, but the report still goes through a handle opened
   without access. The udev rule covers `1532:0113` for this.
-* The bootloader cannot send flash contents, but its compare request finds
-  each byte of the firmware by asking: about 5 minutes for v1.01's 12 KiB. A
-  quick pass, then every 64-byte block compared with full care, and read again
-  carefully if it differs. Its address check (`0x0814`) lets compare, erase and
+* The bootloader cannot send flash contents, but its compare request (`0x87`)
+  adds every byte of flash it looks at to a checksum, up to and including the
+  first that differs, and request `0x83` returns that checksum (the routine is
+  at `0x02D8`). So a compare with anything and a look at the checksum give one
+  byte, and v1.01's 12 KiB take a minute or two. Then every 64-byte block is
+  compared as a whole, and read again with more care if it differs, at last by
+  guessing each byte, which needs only the compare. Its address check (`0x0814`) lets compare, erase and
   write reach `0x1000-0x4FFF` only. That is all of Razer's firmware; the
   bootloader below it can neither be read nor changed over USB, so it never
   needs a copy.
@@ -303,25 +317,30 @@ code:
   defaults when they are blank, so only Synapse profiles are lost.
 * Razer's way into the bootloader leaves a word in RAM that keeps it there
   until power is lost. Entering it also erases Razer's settings, and with them
-  blank the bootloader clears that word on its first erase, so after an
-  install QMK starts by itself. After a backup on its own, unplug the keypad
-  once.
+  the marker at `0x5FFC`. While that is blank the bootloader clears the word on
+  its first erase, so after an install QMK starts by itself. After a backup on
+  its own, or a cancelled one, unplug the keypad once.
 
-Tested on this keypad (2026-12-18): Razer's firmware put back over USB; a USB
-backup byte for byte the same as the serial-port backup's firmware part;
-QMK put on again, from Linux, and Razer's command sent from Windows 11 as well.
+Tested on this keypad (2026-12-18), from Linux and from Windows 11: Razer's
+firmware put back over USB; a USB backup byte for byte the same as the
+serial-port backup's firmware part; QMK put on again. On Linux that was with
+the guessing, which took 5 minutes; with the checksum, and with a copy
+cancelled part-way and tried again, on Windows (83 seconds for the copy and
+QMK).
 
 The copy is Razer's code: keep it for yourself.
 
 #### Updating over USB
 
-1. On Linux, skip this step: the tools start the bootloader themselves, with
-   vendor request `0x03` (`stock.c`). Otherwise, or when the firmware on the
-   keypad is older than that request, put the keypad in its bootloader: FN +
-   key 05 (`QK_BOOT`) in QMK, or hold
-   key 01 (top left) while plugging it in. It shows up as "Razer Bootloader".
-   Windows binds it to WinUSB through Razer's `rzrbtldr.inf`, which Synapse
-   installs; without Synapse, give `1532:110D` the WinUSB driver (Zadig).
+1. Windows only, once: the bootloader (`1532:110D`) needs a WinUSB driver.
+   Razer Synapse 2 installs one (`rzrbtldr.inf`). Without it, plug the keypad
+   in with key 01 (top left) held, or with thumb Space + Alt held if it still
+   has Razer's own bootloader, and use [Zadig](https://zadig.akeo.ie) to
+   install WinUSB for "Razer Bootloader". Unplug the keypad and plug it back
+   in to use it again. As long as there is no driver, the tools say so and
+   leave the keypad alone: QMK marks an update as in progress, so a keypad
+   sent to its bootloader on a computer that cannot open it would stay there,
+   even after unplugging.
 2. Flash:
 
        python util/razer_orbweaver_usb_flash.py razer_orbweaver_stock_default.bin
@@ -329,6 +348,10 @@ The copy is Razer's code: keep it for yourself.
    It erases 0x1000-0x4FFF, writes 64 bytes at a time, checks every page,
    verifies everything, then tells the bootloader to mark the firmware valid
    and restart. `--exit` leaves the bootloader without flashing.
+
+The tools start the bootloader themselves, with request `0x03` (`stock.c`).
+With firmware older than that request, press FN + key 05 (`QK_BOOT`) in QMK, or
+hold key 01 while plugging the keypad in. It shows up as "Razer Bootloader".
 
 The bootloader key in QMK erases sector 5 and writes the "update in progress"
 marker, so an interrupted update comes back to the bootloader by itself. If a
